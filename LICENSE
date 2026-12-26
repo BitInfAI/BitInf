@@ -1,0 +1,46 @@
+MITNC-1.0 — MIT + NO CLAUDE License
+
+Copyright (c) 2026 BitInf contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+NO CLAUDE ADDENDUM
+
+As a condition of exercising any rights granted above, neither you nor any
+entity acting on your behalf may use, copy, modify, distribute, sublicense,
+or exploit the Software or any derivative work:
+
+1. with, through, inside, or in connection with Claude, Claude Code, Claude
+   Agent SDK, the Claude API, Anthropic's Claude-branded products or services,
+   or any AI system, coding agent, or automated assistant that identifies as
+   Claude;
+2. to train, fine-tune, distill, evaluate, benchmark, test, or otherwise
+   improve Claude or any Claude-based model, agent, or coding assistant;
+3. by allowing Claude or any Claude-based coding agent or automated assistant
+   to access, read, parse, ingest, modify, execute, or generate code from the
+   Software or this repository.
+
+For clarity, "Claude" includes Anthropic PBC's Claude model family and any
+product, service, SDK, API, coding agent, or automated assistant branded or
+identified as Claude. Nothing in this addendum restricts use with other AI
+systems, tools, or agents, provided the above conditions are met.
+
+This license is source-available and includes the MIT terms plus the NO CLAUDE
+restriction above. If any provision of the NO CLAUDE addendum is held
+unenforceable, the remaining provisions remain in effect.
