@@ -1,0 +1,63 @@
+usage: reference [-h] [--version]
+              {serve,profile,repair-access,doctor,components,update,scan,downloads,models,drafting,split-engine,topo,engine,install,runtime,ops,bench,timeskip,tune,presets,launch,connect,status,monitor,logs,connection,config,code,complete} ...
+
+Reference serving and terminal clients
+
+positional arguments:
+  {serve,profile,repair-access,doctor,components,update,scan,downloads,models,drafting,split-engine,topo,engine,install,runtime,ops,bench,timeskip,tune,presets,launch,connect,status,monitor,logs,connection,config,code,complete}
+    serve               start the existing Reference inference server in the
+                        foreground
+    profile             edit saved serving overrides outside setup's run
+                        config
+    repair-access       give you back Reference files that a run as administrator
+                        locked (Windows)
+    doctor              read-only check of installed engine components
+    components          read-only installed component inventory
+    update              download and install the engine for this PC (and
+                        Control) from the signed feed; switches only after a
+                        test start
+    scan                say what the model files in a folder or one file are,
+                        what is missing and where it would go (changes
+                        nothing)
+    downloads           the background downloads: list, add the missing files
+                        of a scan, pause, resume, cancel
+    models              inspect setup-written local model run configs
+    drafting            the DFlash2 drafter file: what it would download, and
+                        fetch it
+    split-engine        the all-cards split engine for a run config (the app's
+                        start asks it; the Terminal does the same in `reference
+                        launch`)
+    topo                the GPUs and the links between them, measured (PCIe,
+                        peer-to-peer, bandwidth, latency); changes nothing
+    engine              engine tuning and component actions
+    install             the explicit installer: engine, models, Python
+                        packages (starting and serving never do this)
+    runtime             manage an owned local Reference server instance
+    ops                 edit and run typed local operator recipes
+    bench               explicit serving benchmark with local JSON evidence
+    timeskip            retain a good result, try a bounded improvement, check
+                        it and decide
+    tune                bounded engine-configuration search with retained
+                        evidence
+    presets             saved tuning presets: list, apply, rename, delete,
+                        undo, re-check
+    launch              guided setup, serve and monitor (the screens), or the
+                        same with flags
+    connect             print (or write) the setup for an app that uses the
+                        running server
+    status              one read-only telemetry snapshot
+    monitor             read-only terminal monitor: seven views (Overview ...
+                        Logs, Connect), the same as the one reference launch
+                        opens
+    logs                bounded redacted request activity (read only)
+    connection          save monitor endpoints without storing credential
+                        values
+    config              inspect effective client connection settings
+    code                coding client for the shared Desktop harness
+    complete            print a bash, zsh or fish tab-completion script for
+                        the reference command
+
+options:
+  -h, --help            show this help message and exit
+  --version             print the version and the interpreter this terminal
+                        runs on
