@@ -422,6 +422,84 @@ impl SharedExpert {
         }
         Ok(down)
     }
+
+    /// Batched shared-expert forward over `inputs.len()` token vectors.
+    ///
+    /// `gate`/`up` each run as one multi-token device GEMV, the activation
+    /// (and optional per-token FWHT) stays per token, and `down` runs as one
+    /// more multi-token GEMV. When any multi-token projection is unavailable
+    /// the whole batch falls back to per-token [`Self::forward`].
+    fn forward_batch(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let token_count = inputs.len();
+        let shared_profile = std::env::var_os("BITINF_SHARED_PROFILE").is_some();
+        let shared_start = std::time::Instant::now();
+        let projection_inputs: Vec<Vec<f32>> = if self.rotated_dense {
+            let mut rows = Vec::with_capacity(token_count);
+            for input in inputs {
+                let mut values = input.to_vec();
+                fwht128_in_place(&mut values, "SharedExpert::forward_batch")?;
+                rows.push(values);
+            }
+            rows
+        } else {
+            inputs.to_vec()
+        };
+        let pair_start = std::time::Instant::now();
+        let gate_batch = self.gate.gpu_forward_dense_multi(&projection_inputs);
+        let up_batch = self.up.gpu_forward_dense_multi(&projection_inputs);
+        let (gate_batch, up_batch) = match (gate_batch, up_batch) {
+            (Some(gate), Some(up)) if gate.len() == token_count && up.len() == token_count => {
+                (gate, up)
+            }
+            _ => {
+                let mut outputs = Vec::with_capacity(token_count);
+                for input in inputs {
+                    outputs.push(self.forward(input)?);
+                }
+                return Ok(outputs);
+            }
+        };
+        let gate_up_ms = pair_start.elapsed().as_secs_f64() * 1000.0;
+        let act_start = std::time::Instant::now();
+        let mut activations = Vec::with_capacity(token_count);
+        for (gate, up) in gate_batch.into_iter().zip(up_batch) {
+            let mut activation = Vec::with_capacity(gate.len());
+            for (gate_value, up_value) in gate.into_iter().zip(up) {
+                activation.push(silu(gate_value) * up_value);
+            }
+            if self.rotated_dense {
+                fwht128_in_place(&mut activation, "SharedExpert::forward_batch")?;
+            }
+            activations.push(activation);
+        }
+        let act_ms = act_start.elapsed().as_secs_f64() * 1000.0;
+        let down_start = std::time::Instant::now();
+        let down_batch = match self.down.gpu_forward_dense_multi(&activations) {
+            Some(down) if down.len() == token_count => down,
+            _ => {
+                let mut outputs = Vec::with_capacity(token_count);
+                for input in inputs {
+                    outputs.push(self.forward(input)?);
+                }
+                return Ok(outputs);
+            }
+        };
+        let down_ms = down_start.elapsed().as_secs_f64() * 1000.0;
+        if shared_profile {
+            eprintln!(
+                "bitinf: shared batch tokens={} gate_up={:.3}ms act={:.3}ms down={:.3}ms total={:.3}ms",
+                token_count,
+                gate_up_ms,
+                act_ms,
+                down_ms,
+                shared_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(down_batch)
+    }
 }
 
 #[derive(Debug)]
@@ -652,62 +730,57 @@ impl fmt::Debug for Qwen4Moe {
 }
 
 impl Qwen4Moe {
-    fn forward(&self, input: &[f32]) -> Result<Vec<f32>, Qwen4ForwardError> {
-        let rotated_dense_input = if self.rotated_dense {
-            let mut values = input.to_vec();
-            fwht128_in_place(&mut values, "Qwen4Moe::forward")?;
-            Some(values)
-        } else {
-            None
-        };
-        let router_input = rotated_dense_input.as_deref().unwrap_or(input);
-        let moe_profile = std::env::var_os("BITINF_MOE_PROFILE").is_some();
-        let moe_start = std::time::Instant::now();
-        let logits = self.router.forward(router_input)?;
-        let router_ms = moe_start.elapsed().as_secs_f64() * 1000.0;
-        let base = moe_top_k_route(&logits, self.experts_per_token)?;
+    /// Route one token's router logits and produce the exact final expert
+    /// weights. Shared by the per-token `forward` and `forward_batch` so the
+    /// top-k tie-break and both weight formulas stay identical.
+    fn route_weights(
+        &self,
+        logits: &[f32],
+    ) -> Result<(crate::forward::MoeRoute, Vec<f32>), Qwen4ForwardError> {
+        let base = moe_top_k_route(logits, self.experts_per_token)?;
         let weights: Vec<f32> = if self.normalize_top_k_weights {
             base.weights
                 .iter()
                 .map(|weight| weight * self.expert_weight_scale)
                 .collect()
         } else {
-            let probabilities = softmax(&logits)?;
+            let probabilities = softmax(logits)?;
             base.experts
                 .iter()
                 .map(|&expert| probabilities[expert] * self.expert_weight_scale)
                 .collect()
         };
-        let mut output = vec![0.0f32; self.hidden_size];
+        Ok((base, weights))
+    }
+
+    /// Run one token's selected experts on the CPU, parallelising across the
+    /// selected experts when the per-expert work is large enough.
+    fn expert_outputs_cpu(
+        &self,
+        selected_experts: &[usize],
+        input: &[f32],
+    ) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
         let parallel_experts = self.hidden_size >= 256
-            && base.experts.len() > 1
+            && selected_experts.len() > 1
             && crate::forward::linear_cpu_threads() > 1;
         let expert_inner_threads = std::env::var("BITINF_EXPERT_INNER_THREADS")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|threads| *threads > 0)
             .unwrap_or(1);
-        let routed_start = std::time::Instant::now();
-        let gpu_outputs = if let Qwen4RoutedExperts::Pack { provider, layer } = &self.experts {
-            provider.forward_batch_gpu(*layer, &base.experts, input)?
-        } else {
-            None
-        };
-        let expert_outputs: Vec<Vec<f32>> = if let Some(outputs) = gpu_outputs {
-            outputs
-        } else if parallel_experts {
+        if parallel_experts {
             let worker_count = crate::forward::linear_cpu_threads()
-                .min(base.experts.len())
+                .min(selected_experts.len())
                 .max(1);
             let next = std::sync::atomic::AtomicUsize::new(0);
             let results: Mutex<Vec<Option<Result<Vec<f32>, Qwen4ForwardError>>>> =
-                Mutex::new((0..base.experts.len()).map(|_| None).collect());
+                Mutex::new((0..selected_experts.len()).map(|_| None).collect());
             std::thread::scope(|scope| {
                 for _ in 0..worker_count {
                     let next = &next;
                     let results = &results;
                     let experts = &self.experts;
-                    let selected = &base.experts;
+                    let selected = selected_experts;
                     scope.spawn(move || loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if index >= selected.len() {
@@ -726,7 +799,7 @@ impl Qwen4Moe {
                     });
                 }
             });
-            let mut outputs = Vec::with_capacity(base.experts.len());
+            let mut outputs = Vec::with_capacity(selected_experts.len());
             let mut slots = results.into_inner().expect("expert result lock");
             for slot in slots.drain(..) {
                 match slot {
@@ -738,12 +811,302 @@ impl Qwen4Moe {
                     }
                 }
             }
-            outputs
+            Ok(outputs)
         } else {
-            base.experts
+            selected_experts
                 .iter()
                 .map(|&expert| self.experts.forward(expert, input))
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()
+        }
+    }
+
+    /// CPU routed-expert batch: group `(token, rank)` selections by expert
+    /// (stable token order inside each group), compute expert groups on a
+    /// small worker pool, then hand every token its outputs in rank order.
+    fn expert_outputs_cpu_batch(
+        &self,
+        inputs: &[Vec<f32>],
+        routes: &[(crate::forward::MoeRoute, Vec<f32>)],
+    ) -> Result<Vec<Vec<Vec<f32>>>, Qwen4ForwardError> {
+        let mut groups: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        for (token, (route, _weights)) in routes.iter().enumerate() {
+            if route.experts.len() != self.experts_per_token {
+                return Err(Qwen4ForwardError::InvalidState {
+                    message: format!(
+                        "routed selection for token {token} has {} experts, expected {}",
+                        route.experts.len(),
+                        self.experts_per_token
+                    ),
+                });
+            }
+            for (rank, &expert) in route.experts.iter().enumerate() {
+                groups.entry(expert).or_default().push((token, rank));
+            }
+        }
+        let group_list: Vec<(usize, Vec<(usize, usize)>)> = groups.into_iter().collect();
+        let group_results: Mutex<
+            Vec<Option<Result<Vec<(usize, usize, Vec<f32>)>, Qwen4ForwardError>>>,
+        > = Mutex::new((0..group_list.len()).map(|_| None).collect());
+        let expert_inner_threads = std::env::var("BITINF_EXPERT_INNER_THREADS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|threads| *threads > 0)
+            .unwrap_or(1);
+        let parallel = self.hidden_size >= 256
+            && group_list.len() > 1
+            && crate::forward::linear_cpu_threads() > 1;
+        if parallel {
+            let worker_count = crate::forward::linear_cpu_threads()
+                .min(group_list.len())
+                .max(1);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let next = &next;
+                    let group_results = &group_results;
+                    let group_list = &group_list;
+                    scope.spawn(move || loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= group_list.len() {
+                            break;
+                        }
+                        let (expert, selections) = &group_list[index];
+                        let mut outputs = Vec::with_capacity(selections.len());
+                        let mut failure = None;
+                        for &(token, rank) in selections {
+                            let computed = crate::forward::with_linear_thread_limit(
+                                expert_inner_threads,
+                                || self.experts.forward(*expert, &inputs[token]),
+                            );
+                            match computed {
+                                Ok(output) => outputs.push((token, rank, output)),
+                                Err(error) => {
+                                    failure = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                        let result = match failure {
+                            Some(error) => Err(error),
+                            None => Ok(outputs),
+                        };
+                        group_results.lock().expect("expert group result lock")[index] =
+                            Some(result);
+                    });
+                }
+            });
+        } else {
+            for (index, (expert, selections)) in group_list.iter().enumerate() {
+                let mut outputs = Vec::with_capacity(selections.len());
+                let mut result: Result<(), Qwen4ForwardError> = Ok(());
+                for &(token, rank) in selections {
+                    let computed =
+                        crate::forward::with_linear_thread_limit(expert_inner_threads, || {
+                            self.experts.forward(*expert, &inputs[token])
+                        });
+                    match computed {
+                        Ok(output) => outputs.push((token, rank, output)),
+                        Err(error) => {
+                            result = Err(error);
+                            break;
+                        }
+                    }
+                }
+                let result = result.map(|()| outputs);
+                group_results.lock().expect("expert group result lock")[index] = Some(result);
+            }
+        }
+        let k = self.experts_per_token;
+        let mut slots: Vec<Vec<Option<Vec<f32>>>> = (0..inputs.len())
+            .map(|_| (0..k).map(|_| None).collect())
+            .collect();
+        let mut results = group_results
+            .into_inner()
+            .expect("expert group result lock");
+        for (index, result) in results.drain(..).enumerate() {
+            let result = result.ok_or_else(|| Qwen4ForwardError::InvalidState {
+                message: format!("expert group worker {index} did not produce a result"),
+            })?;
+            for (token, rank, output) in result? {
+                let Some(token_slots) = slots.get_mut(token) else {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!("expert group result token {token} is out of range"),
+                    });
+                };
+                let Some(slot) = token_slots.get_mut(rank) else {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!("expert group result rank {rank} is out of range"),
+                    });
+                };
+                *slot = Some(output);
+            }
+        }
+        let mut outputs = Vec::with_capacity(slots.len());
+        for (token, token_slots) in slots.into_iter().enumerate() {
+            let mut token_outputs = Vec::with_capacity(k);
+            for (rank, slot) in token_slots.into_iter().enumerate() {
+                token_outputs.push(slot.ok_or_else(|| Qwen4ForwardError::InvalidState {
+                    message: format!("routed expert output missing for token {token} rank {rank}"),
+                })?);
+            }
+            outputs.push(token_outputs);
+        }
+        Ok(outputs)
+    }
+
+    /// Batched per-token MoE for prefill. Router logits and the shared expert
+    /// projections use the multi-token dense GEMV path; every token is routed
+    /// independently with the same top-k / weight rules as `forward`.
+    ///
+    /// Pack GPU routed experts keep the existing per-token
+    /// [`PackedExpertProvider::forward_batch_gpu`] call because the fused CUDA
+    /// expert kernel takes a single token vector. CPU routed experts are
+    /// grouped by expert and merged per token in rank order.
+    fn forward_batch(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
+        let token_count = inputs.len();
+        if token_count == 0 {
+            return Ok(Vec::new());
+        }
+        let moe_profile = std::env::var_os("BITINF_MOE_PROFILE").is_some();
+        let rotated_dense_inputs = if self.rotated_dense {
+            let mut rows = Vec::with_capacity(token_count);
+            for input in inputs {
+                let mut values = input.to_vec();
+                fwht128_in_place(&mut values, "Qwen4Moe::forward_batch")?;
+                rows.push(values);
+            }
+            Some(rows)
+        } else {
+            None
+        };
+        let router_inputs: &[Vec<f32>] = match &rotated_dense_inputs {
+            Some(rows) => rows,
+            None => inputs,
+        };
+        let moe_start = std::time::Instant::now();
+        let logits_batch = match self.router.gpu_forward_dense_multi(router_inputs) {
+            Some(logits_batch) if logits_batch.len() == token_count => logits_batch,
+            _ => {
+                let mut rows = Vec::with_capacity(token_count);
+                for router_input in router_inputs {
+                    rows.push(self.router.forward(router_input)?);
+                }
+                rows
+            }
+        };
+        let router_ms = moe_start.elapsed().as_secs_f64() * 1000.0;
+        let routes = logits_batch
+            .iter()
+            .map(|logits| self.route_weights(logits))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let routed_start = std::time::Instant::now();
+        let selection_outputs: Vec<Vec<Vec<f32>>> =
+            if let Qwen4RoutedExperts::Pack { provider, layer } = &self.experts {
+                let mut per_token = Vec::with_capacity(token_count);
+                for (token, (route, _weights)) in routes.iter().enumerate() {
+                    let token_outputs =
+                        match provider.forward_batch_gpu(*layer, &route.experts, &inputs[token])? {
+                            Some(outputs) => outputs,
+                            None => self.expert_outputs_cpu(&route.experts, &inputs[token])?,
+                        };
+                    per_token.push(token_outputs);
+                }
+                per_token
+            } else {
+                self.expert_outputs_cpu_batch(inputs, &routes)?
+            };
+        let mut outputs = Vec::with_capacity(token_count);
+        for (token, ((_route, weights), token_outputs)) in
+            routes.iter().zip(selection_outputs).enumerate()
+        {
+            if token_outputs.len() != weights.len() {
+                return Err(Qwen4ForwardError::InvalidState {
+                    message: format!(
+                        "routed expert outputs for token {token} have {} rows, expected {}",
+                        token_outputs.len(),
+                        weights.len()
+                    ),
+                });
+            }
+            let mut output = vec![0.0f32; self.hidden_size];
+            for (expert_output, &weight) in token_outputs.iter().zip(weights) {
+                for (slot, value) in output.iter_mut().zip(expert_output) {
+                    *slot += weight * value;
+                }
+            }
+            outputs.push(output);
+        }
+        let routed_ms = routed_start.elapsed().as_secs_f64() * 1000.0;
+
+        let shared_start = std::time::Instant::now();
+        if let Some(shared) = &self.shared {
+            let shared_outputs = shared.forward_batch(inputs)?;
+            if shared_outputs.len() != token_count {
+                return Err(Qwen4ForwardError::InvalidState {
+                    message: format!(
+                        "shared expert batch returned {} rows for {token_count} tokens",
+                        shared_outputs.len()
+                    ),
+                });
+            }
+            match &shared.scalar_gate {
+                Some(gate) => {
+                    for token in 0..token_count {
+                        // The shared-expert scalar gate is stored rotated
+                        // (W H128 on K) with dense_rot=1, so it reads the
+                        // rotated activation as well.
+                        let scale = sigmoid(dot(gate, &router_inputs[token])?);
+                        for (slot, value) in outputs[token].iter_mut().zip(&shared_outputs[token]) {
+                            *slot += value * scale;
+                        }
+                    }
+                }
+                None => {
+                    for (output, shared_output) in outputs.iter_mut().zip(shared_outputs) {
+                        for (slot, value) in output.iter_mut().zip(shared_output) {
+                            *slot += value;
+                        }
+                    }
+                }
+            }
+        }
+        if moe_profile {
+            eprintln!(
+                "bitinf: moe router={:.3}ms routed={:.3}ms shared={:.3}ms",
+                router_ms,
+                routed_ms,
+                shared_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(outputs)
+    }
+
+    fn forward(&self, input: &[f32]) -> Result<Vec<f32>, Qwen4ForwardError> {
+        let rotated_dense_input = if self.rotated_dense {
+            let mut values = input.to_vec();
+            fwht128_in_place(&mut values, "Qwen4Moe::forward")?;
+            Some(values)
+        } else {
+            None
+        };
+        let router_input = rotated_dense_input.as_deref().unwrap_or(input);
+        let moe_profile = std::env::var_os("BITINF_MOE_PROFILE").is_some();
+        let moe_start = std::time::Instant::now();
+        let logits = self.router.forward(router_input)?;
+        let router_ms = moe_start.elapsed().as_secs_f64() * 1000.0;
+        let (base, weights) = self.route_weights(&logits)?;
+        let mut output = vec![0.0f32; self.hidden_size];
+        let routed_start = std::time::Instant::now();
+        let gpu_outputs = if let Qwen4RoutedExperts::Pack { provider, layer } = &self.experts {
+            provider.forward_batch_gpu(*layer, &base.experts, input)?
+        } else {
+            None
+        };
+        let expert_outputs: Vec<Vec<f32>> = match gpu_outputs {
+            Some(outputs) => outputs,
+            None => self.expert_outputs_cpu(&base.experts, input)?,
         };
         let routed_ms = routed_start.elapsed().as_secs_f64() * 1000.0;
         for (expert_output, &weight) in expert_outputs.into_iter().zip(&weights) {
@@ -4591,18 +4954,31 @@ impl Qwen4Engine {
                 }
             }
 
-            // 3e. MoE for every token, then one batched hc_ffn.write. MoE and
-            //     the per-token gate write are independent between tokens.
-            let mut moe_outputs: Vec<Vec<f32>> = Vec::with_capacity(token_count);
-            {
+            // 3e. MoE for every token in one batch call, then one batched
+            //     hc_ffn.write. Tokens stay in order; `forward_batch` keeps the
+            //     per-token routing / shared semantics and falls back
+            //     internally where batching is unavailable.
+            let moe_outputs: Vec<Vec<f32>> = {
                 let layer = &self.layers[layer_index];
-                for t in 0..token_count {
-                    let moe_start = std::time::Instant::now();
-                    let moe_output = layer.moe.forward(&ffn_mixed[t])?;
-                    profile_moe[t] += moe_start.elapsed();
-                    moe_outputs.push(moe_output);
+                let moe_start = std::time::Instant::now();
+                let outputs = layer.moe.forward_batch(&ffn_mixed)?;
+                if outputs.len() != token_count {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!(
+                            "layer {layer_label:?} moe.forward_batch returned {} rows for {token_count} tokens",
+                            outputs.len()
+                        ),
+                    });
                 }
-            }
+                // The batch reports one aggregate duration, so the per-token
+                // profile arrays get an equal share; the BITINF_PROFILE output
+                // shape stays one line per token.
+                let per_token_moe = moe_start.elapsed() / token_count as u32;
+                for t in 0..token_count {
+                    profile_moe[t] += per_token_moe;
+                }
+                outputs
+            };
             {
                 let hc_start = std::time::Instant::now();
                 let layer = &self.layers[layer_index];
@@ -14118,5 +14494,168 @@ mod tests {
             "unexpected error: {empty_err:?}"
         );
         assert_eq!(weights.cache.len(), 0);
+    }
+
+    fn moe_fixture_matrix(rows: usize, cols: usize, seed: u64) -> Matrix {
+        let mut state = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let mut data = Vec::with_capacity(rows * cols);
+        for _ in 0..rows * cols {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            data.push((unit * 2.0 - 1.0) * 0.15);
+        }
+        Matrix::new(rows, cols, data).expect("moe fixture matrix")
+    }
+
+    fn moe_fixture_linear(rows: usize, cols: usize, seed: u64) -> Linear {
+        Linear::new(moe_fixture_matrix(rows, cols, seed), None).expect("moe fixture linear")
+    }
+
+    fn moe_fixture_vector(len: usize, seed: u64) -> Vec<f32> {
+        moe_fixture_matrix(1, len, seed).as_slice().to_vec()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tiny_moe(
+        hidden: usize,
+        experts: usize,
+        top_k: usize,
+        intermediate: usize,
+        normalize_top_k_weights: bool,
+        expert_weight_scale: f32,
+        rotated_dense: bool,
+        with_shared: bool,
+    ) -> Qwen4Moe {
+        let router = moe_fixture_linear(experts, hidden, 7);
+        let mut routed = Vec::with_capacity(experts);
+        for expert in 0..experts {
+            let base = 1_000 + expert as u64 * 10;
+            let gate = moe_fixture_linear(intermediate, hidden, base + 1);
+            let up = moe_fixture_linear(intermediate, hidden, base + 2);
+            let down = moe_fixture_linear(hidden, intermediate, base + 3);
+            routed.push(GatedFfn::new(gate, up, down, Activation::Silu).expect("fixture ffn"));
+        }
+        let shared = with_shared.then(|| SharedExpert {
+            gate: moe_fixture_linear(intermediate, hidden, 9_001),
+            up: moe_fixture_linear(intermediate, hidden, 9_002),
+            down: moe_fixture_linear(hidden, intermediate, 9_003),
+            scalar_gate: Some(moe_fixture_vector(hidden, 9_004)),
+            rotated_dense,
+        });
+        Qwen4Moe {
+            router,
+            experts: Qwen4RoutedExperts::Local(routed),
+            shared,
+            experts_per_token: top_k,
+            normalize_top_k_weights,
+            expert_weight_scale,
+            hidden_size: hidden,
+            rotated_dense,
+        }
+    }
+
+    fn assert_rows_close(actual: &[Vec<f32>], expected: &[Vec<f32>], tolerance: f32, label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: row count");
+        let mut max_diff = 0.0f32;
+        for (token, (actual_row, expected_row)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                actual_row.len(),
+                expected_row.len(),
+                "{label}: token {token} width"
+            );
+            for (actual, expected) in actual_row.iter().zip(expected_row) {
+                max_diff = max_diff.max((actual - expected).abs());
+            }
+        }
+        assert!(
+            max_diff <= tolerance,
+            "{label}: max abs diff {max_diff} > {tolerance}"
+        );
+    }
+
+    #[test]
+    fn moe_forward_batch_matches_per_token_forward() {
+        // 256 hidden + top_k=2 keeps the parallel CPU expert path engaged;
+        // hidden is a multiple of 128 so the rotated variants are valid.
+        let token_count = 5;
+        let inputs: Vec<Vec<f32>> = (0..token_count)
+            .map(|token| moe_fixture_vector(256, 20_000 + token as u64))
+            .collect();
+        for &normalize in &[true, false] {
+            for &rotated in &[false, true] {
+                for &with_shared in &[false, true] {
+                    let label =
+                        format!("normalize={normalize} rotated={rotated} shared={with_shared}");
+                    // 128 intermediate so the rotated shared path (FWHT
+                    // before `down`) and hidden (FWHT before router) are valid.
+                    let moe = tiny_moe(256, 4, 2, 128, normalize, 0.75, rotated, with_shared);
+                    let expected: Vec<Vec<f32>> = inputs
+                        .iter()
+                        .map(|input| moe.forward(input).expect("per-token forward"))
+                        .collect();
+                    let actual = moe.forward_batch(&inputs).expect("batch forward");
+                    assert_rows_close(&actual, &expected, 1e-5, &label);
+
+                    // Batch results follow token permutation.
+                    let order = [3usize, 0, 4, 1, 2];
+                    let permuted_inputs: Vec<Vec<f32>> =
+                        order.iter().map(|&token| inputs[token].clone()).collect();
+                    let permuted_actual = moe
+                        .forward_batch(&permuted_inputs)
+                        .expect("permuted batch forward");
+                    let permuted_expected: Vec<Vec<f32>> =
+                        order.iter().map(|&token| expected[token].clone()).collect();
+                    assert_rows_close(
+                        &permuted_actual,
+                        &permuted_expected,
+                        1e-5,
+                        &format!("{label} permuted"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moe_forward_batch_matches_forward_with_tied_logits() {
+        let hidden = 128;
+        let token_count = 4;
+        let inputs: Vec<Vec<f32>> = (0..token_count)
+            .map(|token| moe_fixture_vector(hidden, 30_000 + token as u64))
+            .collect();
+        for &normalize in &[true, false] {
+            let mut moe = tiny_moe(hidden, 4, 2, 128, normalize, 1.0, true, true);
+            // All logits equal: every token must pick experts 0 and 1.
+            moe.router = Linear::new(Matrix::zeros(4, hidden).expect("zero router"), None)
+                .expect("zero router linear");
+            let expected: Vec<Vec<f32>> = inputs
+                .iter()
+                .map(|input| moe.forward(input).expect("per-token tied"))
+                .collect();
+            let actual = moe.forward_batch(&inputs).expect("batch tied");
+            assert_rows_close(
+                &actual,
+                &expected,
+                1e-5,
+                &format!("tied normalize={normalize}"),
+            );
+        }
+    }
+
+    #[test]
+    fn moe_forward_batch_empty_is_empty_and_shape_mismatch_errors() {
+        let moe = tiny_moe(256, 4, 2, 16, true, 1.0, false, true);
+        assert!(moe.forward_batch(&[]).expect("empty batch").is_empty());
+        let err = moe
+            .forward_batch(&[vec![0.0; 3]])
+            .expect_err("wrong input width must error");
+        assert!(
+            matches!(err, Qwen4ForwardError::Forward(_)),
+            "unexpected error: {err:?}"
+        );
     }
 }
