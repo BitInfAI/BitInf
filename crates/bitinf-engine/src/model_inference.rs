@@ -988,6 +988,26 @@ impl TokenForwardModel for ModelInferenceEngine {
         self.forward_logits(token_id)
             .map_err(ModelInferenceError::into_inference_error)
     }
+
+    fn prefill_tokens(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>, InferenceError> {
+        let enabled = std::env::var("BITINF_PREFILL_BATCH")
+            .map(|value| !matches!(value.trim(), "0" | "false" | "False" | "off" | "OFF"))
+            .unwrap_or(false);
+        if enabled {
+            if let ForwardBackend::Qwen4(engine) = &mut self.backend {
+                let tokens: Vec<usize> = prompt_ids.iter().map(|&id| id as usize).collect();
+                let position = engine.position();
+                return engine
+                    .prefill(&tokens, position)
+                    .map_err(|error| ModelInferenceError::Qwen4(error).into_inference_error());
+            }
+        }
+        let mut logits = Vec::new();
+        for &token_id in prompt_ids {
+            logits = self.forward_token(token_id)?;
+        }
+        Ok(logits)
+    }
 }
 
 #[cfg(test)]

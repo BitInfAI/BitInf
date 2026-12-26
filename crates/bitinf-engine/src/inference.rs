@@ -383,6 +383,19 @@ pub trait TokenForwardModel {
     fn reset_cache(&mut self);
     /// Append one token to the cache and return next-token logits.
     fn forward_token(&mut self, token_id: u32) -> Result<Vec<f32>, InferenceError>;
+
+    /// Append all prompt tokens and return the final token's logits.
+    ///
+    /// The default implementation calls [`Self::forward_token`] for every
+    /// token (the sequential reference path). Models with a batched prefill
+    /// may override this while keeping identical output and cache state.
+    fn prefill_tokens(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>, InferenceError> {
+        let mut logits = Vec::new();
+        for &token_id in prompt_ids {
+            logits = self.forward_token(token_id)?;
+        }
+        Ok(logits)
+    }
 }
 
 /// Orchestrates prefill + incremental decode over a [`TokenForwardModel`].
@@ -469,10 +482,7 @@ impl<M: TokenForwardModel> InferenceEngine<M> {
         }
 
         self.model.reset_cache();
-        let mut logits = Vec::new();
-        for &token_id in prompt_ids {
-            logits = self.model.forward_token(token_id)?;
-        }
+        let mut logits = self.model.prefill_tokens(prompt_ids)?;
         if logits.len() != vocab_size {
             return Err(InferenceError::InvalidConfig(format!(
                 "forward returned {} logits for a vocabulary of {vocab_size}",
