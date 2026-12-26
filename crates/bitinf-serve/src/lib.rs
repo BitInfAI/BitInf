@@ -1,0 +1,19 @@
+//! Serving port: HTTP server, API translation, session state, telemetry and auth.
+pub mod api;
+pub mod auth;
+pub mod compat;
+pub mod dialect_routes;
+pub mod dialects;
+pub mod engine_bridge;
+pub mod engine_runtime;
+pub mod engine_service;
+pub mod http_session;
+pub mod lifecycle_routes;
+pub mod middleware;
+pub mod monitor;
+pub mod server;
+pub mod session;
+pub mod template;
+pub mod tools;
+pub mod web_api_routes;
+pub mod web_ui;
