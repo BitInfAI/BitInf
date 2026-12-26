@@ -1,0 +1,1 @@
+No installed models found. Looked in: /var/folders/60/5k8qspgs5p32p5hsj03dc2yc0000gr/T/tmp.mS9xiIjxGd/.local/share/reference/install. If your models are somewhere else, add --install-dir FOLDER (the folder with the reference-*.json files), or run `reference launch` to set one up.
