@@ -88,6 +88,7 @@ pub const CUDA_DRIVER_BINDING_LINKED: bool = true;
 pub const CUDA_KERNEL_NAMES: &[&str] = &[
     "bi_gemv_f32",
     "bi_gemv_f32_dual",
+    "bi_gemv_f32_quad",
     "bi_gemv_f32_multi",
     "bi_matmul_f32",
     "bi_gemv_quant_raw",
@@ -123,6 +124,7 @@ pub const CUDA_LAUNCHER_SYMBOLS: &[&str] = &[
     "bi_cuda_gdn_update_device",
     "bi_cuda_gdn_state_download",
     "bi_cuda_gemv_f32_dual_device",
+    "bi_cuda_gemv_f32_quad_device",
     "bi_cuda_gemv_f32_multi_device",
 ];
 
@@ -558,6 +560,21 @@ struct CudaLaunchFns {
         *mut c_char,
         usize,
     ) -> c_int,
+    gemv_f32_quad_device: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *mut c_char,
+        usize,
+    ) -> c_int,
     gemv_f32_multi_device: unsafe extern "C" fn(
         u64,
         *const f32,
@@ -777,6 +794,7 @@ impl CudaDynamicRuntime {
                 gdn_update_device: library.symbol("bi_cuda_gdn_update_device")?,
                 gdn_state_download: library.symbol("bi_cuda_gdn_state_download")?,
                 gemv_f32_dual_device: library.symbol("bi_cuda_gemv_f32_dual_device")?,
+                gemv_f32_quad_device: library.symbol("bi_cuda_gemv_f32_quad_device")?,
                 gemv_f32_multi_device: library.symbol("bi_cuda_gemv_f32_multi_device")?,
             }
         })
@@ -1517,6 +1535,63 @@ impl CudaDynamicRuntime {
         Ok((out_a, out_b))
     }
 
+    /// Run two to four dense-matrix GEMVs that share one input vector in a
+    /// single kernel launch. `rows[i] == 0` marks an unused trailing matrix
+    /// (rows_a and rows_b must be positive). Outputs are returned
+    /// concatenated in matrix order, so callers split `rows.len()` chunks.
+    fn gemv_f32_quad_device(
+        &self,
+        handles: [u64; 4],
+        rows: [usize; 4],
+        vector: &[f32],
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        let total_rows = rows
+            .iter()
+            .try_fold(0usize, |sum, &value| sum.checked_add(value))
+            .ok_or_else(|| {
+                CudaError::shape("gemv_f32_quad_device", "total rows overflow".to_string())
+            })?;
+        let rows_i = rows
+            .iter()
+            .map(|&value| {
+                c_int::try_from(value).map_err(|_| {
+                    CudaError::shape("gemv_f32_quad_device", format!("rows {value} exceeds i32"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let cols_i = c_int::try_from(cols).map_err(|_| {
+            CudaError::shape("gemv_f32_quad_device", "cols exceeds i32".to_string())
+        })?;
+        let mut out = vec![0.0f32; total_rows];
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.gemv_f32_quad_device)(
+                handles[0],
+                handles[1],
+                handles[2],
+                handles[3],
+                vector.as_ptr(),
+                out.as_mut_ptr(),
+                rows_i[0],
+                rows_i[1],
+                rows_i[2],
+                rows_i[3],
+                cols_i,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(
+                "gemv_f32_quad_device",
+                code,
+                &error_buffer,
+            ));
+        }
+        Ok(out)
+    }
+
     fn gemv_f32_multi_device(
         &self,
         handle: u64,
@@ -1676,6 +1751,16 @@ impl CudaDynamicRuntime {
         _cols: usize,
     ) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
         Err(Self::unavailable("gemv_f32_dual_device"))
+    }
+
+    fn gemv_f32_quad_device(
+        &self,
+        _handles: [u64; 4],
+        _rows: [usize; 4],
+        _vector: &[f32],
+        _cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(Self::unavailable("gemv_f32_quad_device"))
     }
 
     fn gemv_f32_multi_device(
@@ -2189,6 +2274,25 @@ impl CudaBackend {
             Some(device) => device
                 .runtime
                 .gemv_f32_dual_device(handle_a, handle_b, vector, rows_a, rows_b, cols),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Run two to four dense-matrix GEMVs sharing one input vector in one
+    /// kernel launch. Outputs are concatenated in matrix order.
+    pub fn gemv_f32_quad_device(
+        &self,
+        handles: [u64; 4],
+        rows: [usize; 4],
+        vector: &[f32],
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device
+                .runtime
+                .gemv_f32_quad_device(handles, rows, vector, cols),
             None => Err(CudaError::Unavailable {
                 detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
             }),
@@ -2995,6 +3099,7 @@ mod cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensors::DType;
 
     fn seeded(seed: u64, len: usize) -> Vec<f32> {
         let mut state = seed;
@@ -3142,9 +3247,10 @@ mod tests {
                 "missing kernel {name}"
             );
         }
-        assert_eq!(CUDA_KERNEL_NAMES.len(), 14);
+        assert_eq!(CUDA_KERNEL_NAMES.len(), 15);
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_dual"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_quad"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_multi"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_matmul_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_quant_raw"));
@@ -3169,35 +3275,52 @@ mod tests {
         assert!(CUDA_KERNEL_SOURCE.contains("cuLaunchKernel"));
     }
 
-    /// Deterministic Q2_0 (64 elements / 18 bytes) raw matrix bytes: f16
-    /// scale plus 16 bytes of 2-bit codes per block.
-    fn q2_0_raw(rows: usize, cols: usize, seed: u64) -> Vec<u8> {
-        let blocks_per_row = cols / 64;
-        assert_eq!(cols % 64, 0);
-        let mut raw = vec![0u8; rows * blocks_per_row * 18];
+    const GROUPED_EXPERT_PARITY_DTYPES: [DType; 6] = [
+        DType::IQ2_S,
+        DType::IQ3_XXS,
+        DType::IQ3_S,
+        DType::IQ4_XS,
+        DType::IQ4_NL,
+        DType::Q2_0,
+    ];
+
+    /// Deterministic synthetic raw matrix bytes for any grouped-expert dtype:
+    /// each block starts with a finite f16 scale (~2^-5, varying mantissa) and
+    /// the remaining payload bytes are pseudo-random. The dequant kernels mask
+    /// every payload byte into a lookup table index (or sign bit), so every
+    /// block pattern decodes to finite values and no dtype-specific packing
+    /// helper is needed.
+    fn synthetic_quant_raw(dtype: DType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+        let block_elements = dtype.block_elements();
+        let block_bytes = dtype.block_bytes();
+        assert_eq!(cols % block_elements, 0, "{} columns", dtype.name());
+        let blocks_per_row = cols / block_elements;
+        let mut raw = vec![0u8; rows * blocks_per_row * block_bytes];
         let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
         for block in 0..rows * blocks_per_row {
-            let base = block * 18;
+            let base = block * block_bytes;
             state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             // f16 exponent 10 (2^-5) with a varying mantissa: scales ~0.03..0.06.
             let half_bits: u16 = 0x2800 | ((state >> 32) as u16 & 0x03ff);
             raw[base..base + 2].copy_from_slice(&half_bits.to_le_bytes());
-            for byte in 0..16 {
+            for byte in 2..block_bytes {
                 state = state
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
-                raw[base + 2 + byte] = (state >> 40) as u8;
+                raw[base + byte] = (state >> 40) as u8;
             }
         }
         raw
     }
 
-    /// Device parity for the grouped routed-expert kernels: every selection
-    /// of `bi_cuda_expert_grouped_batch` must be bit-identical to running the
-    /// same token through the per-expert `bi_cuda_expert_fused_batch`, and an
-    /// expert shared by several tokens must be decoded only once per row.
+    /// Device parity for the grouped routed-expert kernels across every
+    /// quantized expert dtype the launcher dispatches (IQ2_S, IQ3_XXS, IQ3_S,
+    /// IQ4_XS, IQ4_NL, Q2_0): every selection of `bi_cuda_expert_grouped_batch`
+    /// must be bit-identical to running the same token through the per-expert
+    /// `bi_cuda_expert_fused_batch`, including uneven groups [1,4,1] and
+    /// [2,3,1] that share experts across tokens and permute selection order.
     /// Skips when no CUDA device/launcher/module is available (the default
     /// test environment).
     #[test]
@@ -3210,101 +3333,173 @@ mod tests {
             );
             return;
         }
-        let hidden = 128usize;
-        let intermediate = 64usize;
+        let hidden = 256usize;
+        let intermediate = 256usize;
         let tokens = 6usize;
         let expert_count = 3usize;
-        let mut gate_handles = Vec::new();
-        let mut up_handles = Vec::new();
-        let mut down_handles = Vec::new();
-        for expert in 0..expert_count {
-            let gate = q2_0_raw(intermediate, hidden, 0x100 + expert as u64);
-            let up = q2_0_raw(intermediate, hidden, 0x200 + expert as u64);
-            let down = q2_0_raw(hidden, intermediate, 0x300 + expert as u64);
-            gate_handles.push(backend.upload_raw(&gate).expect("upload gate"));
-            up_handles.push(backend.upload_raw(&up).expect("upload up"));
-            down_handles.push(backend.upload_raw(&down).expect("upload down"));
-        }
         let inputs: Vec<Vec<f32>> = (0..tokens)
             .map(|token| seeded(0x900 + token as u64, hidden))
             .collect();
-        // Uneven groups: experts 1 is shared by four tokens, the others by one.
-        let groups: Vec<(usize, Vec<usize>)> =
-            vec![(0, vec![2]), (1, vec![0, 3, 4, 5]), (2, vec![1])];
-        let mut group_offsets = vec![0i32];
-        let mut selection_rows: Vec<i32> = Vec::new();
-        for (_, rows) in &groups {
-            selection_rows.extend(rows.iter().map(|&row| row as i32));
-            group_offsets.push(selection_rows.len() as i32);
-        }
         let flat_input: Vec<f32> = inputs.iter().flatten().copied().collect();
-        let grouped = backend
-            .expert_grouped_batch(
-                &gate_handles,
-                &up_handles,
-                &down_handles,
-                &group_offsets,
-                &selection_rows,
-                &flat_input,
-                tokens,
-                hidden,
-                intermediate,
-                42,
-                18,
-                64,
-                42,
-                18,
-                64,
-            )
-            .expect("grouped expert batch");
-        assert_eq!(grouped.len(), selection_rows.len() * hidden);
-        let mut exact = 0usize;
-        let mut total = 0usize;
-        let mut max_abs = 0.0f32;
-        for (selection, &token) in selection_rows.iter().enumerate() {
-            let token = token as usize;
-            let expert = groups
-                .iter()
-                .find(|(_, rows)| rows.contains(&token))
-                .map(|(expert, _)| *expert)
-                .expect("selection belongs to a group");
-            let reference = backend
-                .expert_fused_batch(
-                    &[gate_handles[expert]],
-                    &[up_handles[expert]],
-                    &[down_handles[expert]],
-                    &inputs[token],
-                    hidden,
-                    intermediate,
-                    42,
-                    18,
-                    64,
-                    42,
-                    18,
-                    64,
-                )
-                .expect("reference fused batch");
-            let row = &grouped[selection * hidden..(selection + 1) * hidden];
-            for (actual, expected) in row.iter().zip(&reference) {
-                total += 1;
-                if actual.to_bits() == expected.to_bits() {
-                    exact += 1;
+        // (label, [(expert, token rows), ...]) with uneven group sizes.
+        let layouts: [(&str, Vec<(usize, Vec<usize>)>); 2] = [
+            (
+                "[1,4,1]",
+                vec![(0, vec![2]), (1, vec![0, 3, 4, 5]), (2, vec![1])],
+            ),
+            (
+                "[2,3,1]",
+                vec![(2, vec![0, 4]), (0, vec![1, 5, 3]), (1, vec![2])],
+            ),
+        ];
+        let prepared: Vec<(&str, Vec<i32>, Vec<i32>)> = layouts
+            .iter()
+            .map(|(label, groups)| {
+                let mut offsets = vec![0i32];
+                let mut rows = Vec::new();
+                for (_, tokens_for_expert) in groups {
+                    rows.extend(tokens_for_expert.iter().map(|&token| token as i32));
+                    offsets.push(rows.len() as i32);
                 }
-                max_abs = max_abs.max((actual - expected).abs());
+                (*label, offsets, rows)
+            })
+            .collect();
+
+        for dtype in GROUPED_EXPERT_PARITY_DTYPES {
+            let dtype_id = dtype.ggml_type_id() as i32;
+            let block_bytes = dtype.block_bytes();
+            let block_elements = dtype.block_elements();
+            let mut gate_handles = Vec::new();
+            let mut up_handles = Vec::new();
+            let mut down_handles = Vec::new();
+            for expert in 0..expert_count {
+                let gate = synthetic_quant_raw(dtype, intermediate, hidden, 0x100 + expert as u64);
+                let up = synthetic_quant_raw(dtype, intermediate, hidden, 0x200 + expert as u64);
+                let down = synthetic_quant_raw(dtype, hidden, intermediate, 0x300 + expert as u64);
+                gate_handles.push(backend.upload_raw(&gate).expect("upload gate"));
+                up_handles.push(backend.upload_raw(&up).expect("upload up"));
+                down_handles.push(backend.upload_raw(&down).expect("upload down"));
+            }
+            for ((label, groups), (_, group_offsets, selection_rows)) in
+                layouts.iter().zip(&prepared)
+            {
+                // Handles are indexed by group, as in the engine's grouped
+                // path: group g's handles belong to that group's expert.
+                let layout_gates: Vec<u64> = groups
+                    .iter()
+                    .map(|(expert, _)| gate_handles[*expert])
+                    .collect();
+                let layout_ups: Vec<u64> = groups
+                    .iter()
+                    .map(|(expert, _)| up_handles[*expert])
+                    .collect();
+                let layout_downs: Vec<u64> = groups
+                    .iter()
+                    .map(|(expert, _)| down_handles[*expert])
+                    .collect();
+                let grouped = backend
+                    .expert_grouped_batch(
+                        &layout_gates,
+                        &layout_ups,
+                        &layout_downs,
+                        group_offsets,
+                        selection_rows,
+                        &flat_input,
+                        tokens,
+                        hidden,
+                        intermediate,
+                        dtype_id,
+                        block_bytes,
+                        block_elements,
+                        dtype_id,
+                        block_bytes,
+                        block_elements,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "grouped expert batch {} {label} failed: {error}",
+                            dtype.name()
+                        )
+                    });
+                assert_eq!(
+                    grouped.len(),
+                    selection_rows.len() * hidden,
+                    "grouped expert batch {} {label} output length",
+                    dtype.name()
+                );
+                let mut exact = 0usize;
+                let mut total = 0usize;
+                let mut max_abs = 0.0f32;
+                let mut first_mismatch: Option<(usize, usize, usize, f32, f32)> = None;
+                for (selection, &token) in selection_rows.iter().enumerate() {
+                    let token = token as usize;
+                    let expert = groups
+                        .iter()
+                        .find(|(_, rows)| rows.contains(&token))
+                        .map(|(expert, _)| *expert)
+                        .expect("selection belongs to a group");
+                    let reference = backend
+                        .expert_fused_batch(
+                            &[gate_handles[expert]],
+                            &[up_handles[expert]],
+                            &[down_handles[expert]],
+                            &inputs[token],
+                            hidden,
+                            intermediate,
+                            dtype_id,
+                            block_bytes,
+                            block_elements,
+                            dtype_id,
+                            block_bytes,
+                            block_elements,
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "fused expert batch {} {label} failed: {error}",
+                                dtype.name()
+                            )
+                        });
+                    assert_eq!(reference.len(), hidden);
+                    let row = &grouped[selection * hidden..(selection + 1) * hidden];
+                    for (col, (actual, expected)) in row.iter().zip(&reference).enumerate() {
+                        total += 1;
+                        if actual.to_bits() == expected.to_bits() {
+                            exact += 1;
+                        } else if first_mismatch.is_none() {
+                            first_mismatch = Some((selection, token, col, *actual, *expected));
+                        }
+                        max_abs = max_abs.max((actual - expected).abs());
+                    }
+                }
+                println!(
+                    "grouped expert batch {} {label}: max_abs_diff={max_abs} bit-exact {exact}/{total} len={} tokens={tokens}",
+                    dtype.name(),
+                    grouped.len()
+                );
+                assert!(
+                    grouped.iter().all(|value| value.is_finite()),
+                    "grouped expert batch {} {label} produced a non-finite value",
+                    dtype.name()
+                );
+                assert_eq!(
+                    max_abs, 0.0,
+                    "grouped expert batch {} {label}: max_abs_diff={max_abs} bit-exact {exact}/{total} first_mismatch={first_mismatch:?} (selection, token, col, grouped, fused)",
+                    dtype.name()
+                );
+                assert_eq!(
+                    exact, total,
+                    "grouped expert batch {} {label}: max_abs_diff={max_abs} bit-exact {exact}/{total} first_mismatch={first_mismatch:?}",
+                    dtype.name()
+                );
+            }
+            for handle in gate_handles
+                .into_iter()
+                .chain(up_handles)
+                .chain(down_handles)
+            {
+                let _ = backend.free_raw(handle);
             }
         }
-        println!("grouped expert parity: bit-exact {exact}/{total}, max_abs_diff={max_abs}");
-        for handle in gate_handles
-            .into_iter()
-            .chain(up_handles)
-            .chain(down_handles)
-        {
-            let _ = backend.free_raw(handle);
-        }
-        assert_eq!(
-            exact, total,
-            "grouped kernels must be bit-identical to the per-expert kernel"
-        );
     }
 
     #[test]

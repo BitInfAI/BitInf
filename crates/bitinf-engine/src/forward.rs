@@ -3067,35 +3067,75 @@ impl Linear {
         Some((handle, rows, cols))
     }
 
+    /// Run this layer and up to three more layers that share `input` as one
+    /// multi-matrix device GEMV (`bi_gemv_f32_quad`). Outputs are returned in
+    /// `[self, others...]` order with biases added on the host exactly as in
+    /// [`Self::gpu_forward_dense`]. Every matrix must use the GPU dense path;
+    /// any unavailable handle or shape mismatch returns `None` so the caller
+    /// keeps its original per-layer fallback and numerics.
+    pub(crate) fn gpu_forward_dense_group(
+        &self,
+        others: &[&Linear],
+        input: &[f32],
+    ) -> Option<Vec<Vec<f32>>> {
+        let count = others.len() + 1;
+        if !Self::gpu_dense_enabled() || !(2..=4).contains(&count) {
+            return None;
+        }
+        let backend = crate::cuda_backend::global_gpu_backend()?;
+        let mut gpu = backend.lock().ok()?;
+        let (handle, rows, cols) = self.gpu_handle_ready(&mut gpu)?;
+        if cols != input.len() {
+            return None;
+        }
+        let mut handles = [0u64; 4];
+        let mut all_rows = [0usize; 4];
+        handles[0] = handle;
+        all_rows[0] = rows;
+        for (slot, other) in others.iter().enumerate() {
+            let (handle, rows, other_cols) = other.gpu_handle_ready(&mut gpu)?;
+            if other_cols != cols {
+                return None;
+            }
+            handles[slot + 1] = handle;
+            all_rows[slot + 1] = rows;
+        }
+        let flat = gpu
+            .gemv_f32_quad_device(handles, all_rows, input, cols)
+            .ok()?;
+        let mut result = Vec::with_capacity(count);
+        let mut offset = 0usize;
+        for (index, &len) in all_rows.iter().take(count).enumerate() {
+            let end = offset.checked_add(len)?;
+            let mut out = flat.get(offset..end)?.to_vec();
+            offset = end;
+            let bias = if index == 0 {
+                self.bias.as_deref()
+            } else {
+                others[index - 1].bias.as_deref()
+            };
+            if let Some(bias) = bias {
+                for (slot, &bias) in out.iter_mut().zip(bias) {
+                    *slot += bias;
+                }
+            }
+            result.push(out);
+        }
+        if offset != flat.len() {
+            return None;
+        }
+        Self::log_gpu_dense_active(all_rows[0], cols);
+        Some(result)
+    }
+
     pub(crate) fn gpu_forward_dense_pair(
         &self,
         other: &Linear,
         input: &[f32],
     ) -> Option<(Vec<f32>, Vec<f32>)> {
-        if !Self::gpu_dense_enabled() {
-            return None;
-        }
-        let backend = crate::cuda_backend::global_gpu_backend()?;
-        let mut gpu = backend.lock().ok()?;
-        let (handle_a, rows_a, cols_a) = self.gpu_handle_ready(&mut gpu)?;
-        let (handle_b, rows_b, cols_b) = other.gpu_handle_ready(&mut gpu)?;
-        if cols_a != cols_b || cols_a != input.len() {
-            return None;
-        }
-        let (mut out_a, mut out_b) = gpu
-            .gemv_f32_dual_device(handle_a, handle_b, input, rows_a, rows_b, cols_a)
-            .ok()?;
-        if let Some(bias) = self.bias.as_deref() {
-            for (slot, &bias) in out_a.iter_mut().zip(bias) {
-                *slot += bias;
-            }
-        }
-        if let Some(bias) = other.bias.as_deref() {
-            for (slot, &bias) in out_b.iter_mut().zip(bias) {
-                *slot += bias;
-            }
-        }
-        Self::log_gpu_dense_active(rows_a, cols_a);
+        let mut outputs = self.gpu_forward_dense_group(&[other], input)?;
+        let out_b = outputs.pop()?;
+        let out_a = outputs.pop()?;
         Some((out_a, out_b))
     }
 
@@ -6358,5 +6398,87 @@ mod tests {
                 expected
             );
         }
+    }
+
+    fn seeded_gpu_matrix(seed: u64, len: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let unit = (state >> 40) as f32 / (1u64 << 24) as f32;
+                (unit - 0.5) * 0.2
+            })
+            .collect()
+    }
+
+    /// The fused multi-matrix GEMV must be bit-identical to the individual
+    /// GPU dense projections it replaces (same per-row kernel math), including
+    /// host-side biases. Skips when no CUDA device/launcher is available.
+    #[test]
+    fn gpu_dense_group_matches_individual_forward_when_cuda_available() {
+        let Some(backend) = crate::cuda_backend::global_gpu_backend() else {
+            return;
+        };
+        if !backend
+            .lock()
+            .map(|gpu| gpu.is_accelerated())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let rows = 320usize;
+        let cols = 1024usize;
+        let make = |seed: u64, bias: Option<f32>| {
+            let matrix = Matrix::new(rows, cols, seeded_gpu_matrix(seed, rows * cols)).unwrap();
+            let bias = bias.map(|value| vec![value; rows]);
+            Linear::new(matrix, bias).unwrap()
+        };
+        let a = make(0x11, Some(0.01));
+        let b = make(0x22, None);
+        let c = make(0x33, Some(-0.02));
+        let d = make(0x44, Some(0.03));
+        let input = seeded_gpu_matrix(0x55, cols);
+        let reference: Vec<Vec<f32>> = [&a, &b, &c, &d]
+            .iter()
+            .map(|linear| linear.forward(&input).unwrap())
+            .collect();
+        let assert_bitwise = |actual: &[Vec<f32>], expected: &[Vec<f32>]| {
+            assert_eq!(actual.len(), expected.len());
+            for (row_index, (actual_row, expected_row)) in
+                actual.iter().zip(expected.iter()).enumerate()
+            {
+                assert_eq!(actual_row.len(), expected_row.len());
+                for (index, (left, right)) in actual_row.iter().zip(expected_row).enumerate() {
+                    assert_eq!(
+                        left.to_bits(),
+                        right.to_bits(),
+                        "row {row_index} element {index}: {left} vs {right}"
+                    );
+                }
+            }
+        };
+        let triple = a
+            .gpu_forward_dense_group(&[&b, &c], &input)
+            .expect("fused triple GEMV");
+        assert_bitwise(&triple, &reference[..3]);
+        let quad = a
+            .gpu_forward_dense_group(&[&b, &c, &d], &input)
+            .expect("fused quad GEMV");
+        assert_bitwise(&quad, &reference[..4]);
+        let pair = a
+            .gpu_forward_dense_pair(&b, &input)
+            .expect("fused pair GEMV");
+        assert_bitwise(&[pair.0, pair.1], &reference[..2]);
+    }
+
+    #[test]
+    fn gpu_dense_group_declines_matrices_below_threshold() {
+        let a = Linear::new(Matrix::new(2, 3, vec![0.5; 6]).unwrap(), None).unwrap();
+        let b = Linear::new(Matrix::new(2, 3, vec![-0.25; 6]).unwrap(), None).unwrap();
+        let input = [1.0f32, 2.0, 3.0];
+        assert!(a.gpu_forward_dense_group(&[&b], &input).is_none());
+        assert!(a.gpu_forward_dense_pair(&b, &input).is_none());
     }
 }

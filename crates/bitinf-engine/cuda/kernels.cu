@@ -91,6 +91,59 @@ extern "C" __global__ void bi_gemv_f32_dual(
     }
 }
 
+// Up to four independent matrices sharing one input vector. The rows of all
+// outputs are concatenated in (a, b, c, d) order, so a three-matrix projection
+// (for example attention Q/K/V) passes rows_c/rows_d as zero. Every row uses
+// the same block and reduction order as bi_gemv_f32, so each output row is
+// bitwise identical to a separate single-matrix GEMV launch.
+extern "C" __global__ void bi_gemv_f32_quad(
+    const float *matrix_a,
+    const float *matrix_b,
+    const float *matrix_c,
+    const float *matrix_d,
+    const float *vector,
+    float *out,
+    int rows_a,
+    int rows_b,
+    int rows_c,
+    int rows_d,
+    int cols)
+{
+    int row = blockIdx.x;
+    int end_b = rows_a + rows_b;
+    int end_c = end_b + rows_c;
+    int total = end_c + rows_d;
+    if (row >= total) {
+        return;
+    }
+    const float *row_values;
+    if (row < rows_a) {
+        row_values = matrix_a + (long long)row * cols;
+    } else if (row < end_b) {
+        row_values = matrix_b + (long long)(row - rows_a) * cols;
+    } else if (row < end_c) {
+        row_values = matrix_c + (long long)(row - end_b) * cols;
+    } else {
+        row_values = matrix_d + (long long)(row - end_c) * cols;
+    }
+    float local = 0.0f;
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+        local += row_values[col] * vector[col];
+    }
+    extern __shared__ float shared[];
+    shared[threadIdx.x] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            shared[threadIdx.x] += shared[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[row] = shared[0];
+    }
+}
+
 extern "C" __global__ void bi_gemv_f32_multi(
     const float *matrix,
     const float *vectors,
@@ -1061,6 +1114,7 @@ struct BiCudaState {
     CUmodule module;
     CUfunction gemv;
     CUfunction gemv_dual;
+    CUfunction gemv_quad;
     CUfunction gemv_multi;
     CUfunction matmul;
     CUfunction quant_gemv;
@@ -1116,6 +1170,9 @@ void bi_cuda_reset_functions() {
     bi_cuda_state.attention_scores = nullptr;
     bi_cuda_state.attention_weighted = nullptr;
     bi_cuda_state.rmsnorm = nullptr;
+    bi_cuda_state.gemv_dual = nullptr;
+    bi_cuda_state.gemv_quad = nullptr;
+    bi_cuda_state.gemv_multi = nullptr;
 }
 
 int bi_cuda_ensure_context(char *errbuf, size_t errlen) {
@@ -1233,7 +1290,7 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         bi_cuda_unload_module();
         return failure;
     }
-    const char *names[14] = {
+    const char *names[15] = {
         "bi_gemv_f32",
         "bi_matmul_f32",
         "bi_gemv_quant_raw",
@@ -1247,9 +1304,10 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         "bi_rmsnorm_f32",
         "bi_gdn_update",
         "bi_gemv_f32_dual",
+        "bi_gemv_f32_quad",
         "bi_gemv_f32_multi",
     };
-    CUfunction *slots[14] = {
+    CUfunction *slots[15] = {
         &bi_cuda_state.gemv,
         &bi_cuda_state.matmul,
         &bi_cuda_state.quant_gemv,
@@ -1263,9 +1321,10 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         &bi_cuda_state.rmsnorm,
         &bi_cuda_state.gdn_update,
         &bi_cuda_state.gemv_dual,
+        &bi_cuda_state.gemv_quad,
         &bi_cuda_state.gemv_multi,
     };
-    for (int i = 0; i < 14; ++i) {
+    for (int i = 0; i < 15; ++i) {
         result = cuModuleGetFunction(slots[i], bi_cuda_state.module, names[i]);
         if (result != CUDA_SUCCESS) {
             int failure = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, names[i], result);
@@ -1705,6 +1764,53 @@ extern "C" int bi_cuda_gemv_f32_multi_device(
     if (sync_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(multi gemv)", sync_result);
     copy_result = cuMemcpyDtoH(out, d_out, out_bytes);
     if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(multi out)", copy_result);
+    return BI_LAUNCH_OK;
+}
+
+extern "C" int bi_cuda_gemv_f32_quad_device(
+    unsigned long long matrix_a, unsigned long long matrix_b,
+    unsigned long long matrix_c, unsigned long long matrix_d,
+    const float *vector, float *out,
+    int rows_a, int rows_b, int rows_c, int rows_d, int cols,
+    char *errbuf, size_t errlen) {
+    if (bi_cuda_state.gemv_quad == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA gemv_f32_quad is not loaded");
+    }
+    if (matrix_a == 0 || matrix_b == 0 || vector == nullptr || out == nullptr ||
+        rows_a <= 0 || rows_b <= 0 || rows_c < 0 || rows_d < 0 || cols <= 0 ||
+        (rows_c > 0 && matrix_c == 0) || (rows_d > 0 && matrix_d == 0)) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_gemv_f32_quad_device: invalid arguments");
+    }
+    long long total_rows = (long long)rows_a + (long long)rows_b + (long long)rows_c + (long long)rows_d;
+    if (total_rows > 2147483647LL) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_gemv_f32_quad_device: total rows exceeds i32");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    const size_t vector_bytes = (size_t)cols * sizeof(float);
+    const size_t out_bytes = (size_t)total_rows * sizeof(float);
+    int status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_in, &bi_cuda_state.scratch_in_bytes, vector_bytes, "scratch quad f32 vector", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_out, &bi_cuda_state.scratch_out_bytes, out_bytes, "scratch quad f32 out", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    CUdeviceptr d_vector = bi_cuda_state.scratch_in;
+    CUdeviceptr d_out = bi_cuda_state.scratch_out;
+    CUresult copy_result = cuMemcpyHtoD(d_vector, vector, vector_bytes);
+    if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(quad f32 vector)", copy_result);
+    CUdeviceptr d_a = (CUdeviceptr)matrix_a;
+    CUdeviceptr d_b = (CUdeviceptr)matrix_b;
+    CUdeviceptr d_c = (CUdeviceptr)matrix_c;
+    CUdeviceptr d_d = (CUdeviceptr)matrix_d;
+    void *params[] = {&d_a, &d_b, &d_c, &d_d, &d_vector, &d_out, &rows_a, &rows_b, &rows_c, &rows_d, &cols};
+    CUresult result = cuLaunchKernel(bi_cuda_state.gemv_quad, (unsigned int)total_rows, 1, 1,
+                                     256, 1, 1, 256 * sizeof(float), nullptr, params, nullptr);
+    if (result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(quad gemv)", result);
+    CUresult sync_result = cuCtxSynchronize();
+    if (sync_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(quad gemv)", sync_result);
+    copy_result = cuMemcpyDtoH(out, d_out, out_bytes);
+    if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(quad out)", copy_result);
     return BI_LAUNCH_OK;
 }
 

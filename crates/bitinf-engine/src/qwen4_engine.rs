@@ -366,8 +366,47 @@ struct SharedExpert {
 }
 
 impl SharedExpert {
-    fn forward(&self, input: &[f32]) -> Result<Vec<f32>, Qwen4ForwardError> {
+    /// Activation and down projection after `gate`/`up` were projected for the
+    /// already-rotated (when `rotated_dense`) input. `gate_ms`/`up_ms`/
+    /// `gate_up_ms` only feed the optional `BITINF_SHARED_PROFILE` line; the
+    /// fused router+gate+up path attributes that launch to its caller.
+    fn forward_after_gate_up(
+        &self,
+        gate: Vec<f32>,
+        up: Vec<f32>,
+        gate_ms: f64,
+        up_ms: f64,
+        gate_up_ms: f64,
+        shared_start: std::time::Instant,
+    ) -> Result<Vec<f32>, Qwen4ForwardError> {
         let shared_profile = std::env::var_os("BITINF_SHARED_PROFILE").is_some();
+        let act_start = std::time::Instant::now();
+        let mut activation = Vec::with_capacity(gate.len());
+        for (gate_value, up_value) in gate.into_iter().zip(up) {
+            activation.push(silu(gate_value) * up_value);
+        }
+        if self.rotated_dense {
+            fwht128_in_place(&mut activation, "SharedExpert::forward")?;
+        }
+        let act_ms = act_start.elapsed().as_secs_f64() * 1000.0;
+        let down_start = std::time::Instant::now();
+        let down = self.down.forward(&activation)?;
+        let down_ms = down_start.elapsed().as_secs_f64() * 1000.0;
+        if shared_profile {
+            eprintln!(
+                "bitinf: shared gate={:.3}ms up={:.3}ms gate_up={:.3}ms act={:.3}ms down={:.3}ms total={:.3}ms",
+                gate_ms,
+                up_ms,
+                gate_up_ms,
+                act_ms,
+                down_ms,
+                shared_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(down)
+    }
+
+    fn forward(&self, input: &[f32]) -> Result<Vec<f32>, Qwen4ForwardError> {
         let shared_start = std::time::Instant::now();
         let rotated = if self.rotated_dense {
             let mut values = input.to_vec();
@@ -397,30 +436,7 @@ impl SharedExpert {
             let up_ms = up_start.elapsed().as_secs_f64() * 1000.0;
             (gate, up, gate_ms, up_ms, gate_ms + up_ms)
         };
-        let act_start = std::time::Instant::now();
-        let mut activation = Vec::with_capacity(gate.len());
-        for (gate_value, up_value) in gate.into_iter().zip(up) {
-            activation.push(silu(gate_value) * up_value);
-        }
-        if self.rotated_dense {
-            fwht128_in_place(&mut activation, "SharedExpert::forward")?;
-        }
-        let act_ms = act_start.elapsed().as_secs_f64() * 1000.0;
-        let down_start = std::time::Instant::now();
-        let down = self.down.forward(&activation)?;
-        let down_ms = down_start.elapsed().as_secs_f64() * 1000.0;
-        if shared_profile {
-            eprintln!(
-                "bitinf: shared gate={:.3}ms up={:.3}ms gate_up={:.3}ms act={:.3}ms down={:.3}ms total={:.3}ms",
-                gate_ms,
-                up_ms,
-                gate_up_ms,
-                act_ms,
-                down_ms,
-                shared_start.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        Ok(down)
+        self.forward_after_gate_up(gate, up, gate_ms, up_ms, gate_up_ms, shared_start)
     }
 
     /// Batched shared-expert forward over `inputs.len()` token vectors.
@@ -1221,7 +1237,19 @@ impl Qwen4Moe {
         let router_input = rotated_dense_input.as_deref().unwrap_or(input);
         let moe_profile = std::env::var_os("BITINF_MOE_PROFILE").is_some();
         let moe_start = std::time::Instant::now();
-        let logits = self.router.forward(router_input)?;
+        // Router and the shared expert's gate/up all read the same projection
+        // input: fuse them into one device GEMV launch when a shared expert
+        // exists and every matrix can use the GPU dense path. Otherwise keep
+        // the original router call and shared projection.
+        let fused_shared = self.shared.as_ref().and_then(|shared| {
+            self.router
+                .gpu_forward_dense_group(&[&shared.gate, &shared.up], router_input)
+                .map(<[Vec<f32>; 3]>::try_from)
+        });
+        let (logits, shared_pair) = match fused_shared {
+            Some(Ok([router_logits, gate, up])) => (router_logits, Some((gate, up))),
+            _ => (self.router.forward(router_input)?, None),
+        };
         let router_ms = moe_start.elapsed().as_secs_f64() * 1000.0;
         let (base, weights) = self.route_weights(&logits)?;
         let mut output = vec![0.0f32; self.hidden_size];
@@ -1243,7 +1271,12 @@ impl Qwen4Moe {
         }
         let shared_start = std::time::Instant::now();
         if let Some(shared) = &self.shared {
-            let mut shared_output = shared.forward(input)?;
+            let mut shared_output = match shared_pair {
+                Some((gate, up)) => {
+                    shared.forward_after_gate_up(gate, up, 0.0, 0.0, 0.0, shared_start)?
+                }
+                None => shared.forward(input)?,
+            };
             if let Some(gate) = &shared.scalar_gate {
                 // The shared-expert scalar gate is stored rotated (W H128 on K)
                 // with dense_rot=1, so it reads the rotated activation as well.
@@ -5426,12 +5459,31 @@ fn forward_qwen4_attention(
         // With dense_rot=1 all four projection matrices (q/k/v and the fused
         // indexer q/k rows) are stored rotated, so QSA receives FWHT128(x).
         let qsa_input = rotated_input.as_deref().unwrap_or(input);
-        let projections = Qwen4QsaProjections {
-            tokens: 1,
-            q: weights.q_proj.forward(qsa_input)?,
-            k: weights.k_proj.forward(qsa_input)?,
-            v: weights.v_proj.forward(qsa_input)?,
-            indexer_qk: indexer_qk_proj.forward(qsa_input)?,
+        // All four projections share one input: submit them as one GEMV
+        // launch (one H2D, one sync, one D2H) when every matrix can use the
+        // GPU dense path, otherwise keep the original per-matrix fallback.
+        let projections = match weights
+            .q_proj
+            .gpu_forward_dense_group(
+                &[&weights.k_proj, &weights.v_proj, &*indexer_qk_proj],
+                qsa_input,
+            )
+            .map(<[Vec<f32>; 4]>::try_from)
+        {
+            Some(Ok([q, k, v, indexer_qk])) => Qwen4QsaProjections {
+                tokens: 1,
+                q,
+                k,
+                v,
+                indexer_qk,
+            },
+            _ => Qwen4QsaProjections {
+                tokens: 1,
+                q: weights.q_proj.forward(qsa_input)?,
+                k: weights.k_proj.forward(qsa_input)?,
+                v: weights.v_proj.forward(qsa_input)?,
+                indexer_qk: indexer_qk_proj.forward(qsa_input)?,
+            },
         };
         let norms = Qwen4QsaNormWeights {
             q_norm: q_norm_raw,
@@ -5447,9 +5499,21 @@ fn forward_qwen4_attention(
         }
         return Ok(weights.o_proj.forward(&attended)?);
     }
-    let q_full = weights.q_proj.forward(projection_input)?;
-    let key = weights.k_proj.forward(projection_input)?;
-    let value = weights.v_proj.forward(projection_input)?;
+    // Q/K/V share one input: one fused GEMV launch (single H2D/sync/D2H)
+    // replaces three separate launches. The fallback stays available for
+    // matrices below the GPU dense threshold or when the backend is absent.
+    let (q_full, key, value) = match weights
+        .q_proj
+        .gpu_forward_dense_group(&[&weights.k_proj, &weights.v_proj], projection_input)
+        .map(<[Vec<f32>; 3]>::try_from)
+    {
+        Some(Ok([q, k, v])) => (q, k, v),
+        _ => (
+            weights.q_proj.forward(projection_input)?,
+            weights.k_proj.forward(projection_input)?,
+            weights.v_proj.forward(projection_input)?,
+        ),
+    };
     let prepared = prepare_qwen4_dense_attention_token(
         rope,
         attention,

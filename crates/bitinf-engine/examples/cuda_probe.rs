@@ -1,3 +1,207 @@
+use bitinf_engine::tensors::DType;
+
+const PROBE_EXPERT_DTYPES: [DType; 6] = [
+    DType::IQ2_S,
+    DType::IQ3_XXS,
+    DType::IQ3_S,
+    DType::IQ4_XS,
+    DType::IQ4_NL,
+    DType::Q2_0,
+];
+
+/// Deterministic synthetic raw matrix bytes for any grouped-expert dtype:
+/// finite f16 scale (~2^-5) plus pseudo-random payload bytes per block. The
+/// dequant kernels mask payload bytes into table indices, so every block
+/// pattern decodes to finite values without dtype-specific packing helpers.
+fn synthetic_quant_raw(dtype: DType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+    let block_elements = dtype.block_elements();
+    let block_bytes = dtype.block_bytes();
+    assert_eq!(cols % block_elements, 0, "{} columns", dtype.name());
+    let blocks_per_row = cols / block_elements;
+    let mut raw = vec![0u8; rows * blocks_per_row * block_bytes];
+    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+    for block in 0..rows * blocks_per_row {
+        let base = block * block_bytes;
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let half_bits: u16 = 0x2800 | ((state >> 32) as u16 & 0x03ff);
+        raw[base..base + 2].copy_from_slice(&half_bits.to_le_bytes());
+        for byte in 2..block_bytes {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            raw[base + byte] = (state >> 40) as u8;
+        }
+    }
+    raw
+}
+
+fn probe_seeded(seed: u64, len: usize) -> Vec<f32> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let unit = ((state >> 40) as f32) / ((1u64 << 24) as f32);
+        out.push((unit * 2.0 - 1.0) * 1.75);
+    }
+    out
+}
+
+/// Compare the grouped expert batch against the per-expert fused batch for
+/// every quantized expert dtype the launcher dispatches, and print one
+/// `grouped expert batch <TYPE>: ...` line per dtype.
+fn probe_grouped_expert_batches(backend: &bitinf_engine::cuda_backend::CudaBackend) {
+    let hidden = 256usize;
+    let intermediate = 256usize;
+    let tokens = 6usize;
+    let expert_count = 3usize;
+    let inputs: Vec<Vec<f32>> = (0..tokens)
+        .map(|token| probe_seeded(0x900 + token as u64, hidden))
+        .collect();
+    let flat_input: Vec<f32> = inputs.iter().flatten().copied().collect();
+    // Uneven groups [1,4,1]: expert 1 serves four tokens, the others one.
+    let groups: Vec<(usize, Vec<usize>)> = vec![(0, vec![2]), (1, vec![0, 3, 4, 5]), (2, vec![1])];
+    let mut group_offsets = vec![0i32];
+    let mut selection_rows: Vec<i32> = Vec::new();
+    for (_, rows) in &groups {
+        selection_rows.extend(rows.iter().map(|&token| token as i32));
+        group_offsets.push(selection_rows.len() as i32);
+    }
+    for dtype in PROBE_EXPERT_DTYPES {
+        let dtype_id = dtype.ggml_type_id() as i32;
+        let block_bytes = dtype.block_bytes();
+        let block_elements = dtype.block_elements();
+        let mut gate_handles = Vec::new();
+        let mut up_handles = Vec::new();
+        let mut down_handles = Vec::new();
+        let mut upload_error = None;
+        for expert in 0..expert_count {
+            let gate = synthetic_quant_raw(dtype, intermediate, hidden, 0x100 + expert as u64);
+            let up = synthetic_quant_raw(dtype, intermediate, hidden, 0x200 + expert as u64);
+            let down = synthetic_quant_raw(dtype, hidden, intermediate, 0x300 + expert as u64);
+            match (
+                backend.upload_raw(&gate),
+                backend.upload_raw(&up),
+                backend.upload_raw(&down),
+            ) {
+                (Ok(gate), Ok(up), Ok(down)) => {
+                    gate_handles.push(gate);
+                    up_handles.push(up);
+                    down_handles.push(down);
+                }
+                (gate, up, down) => {
+                    if let Ok(handle) = gate {
+                        gate_handles.push(handle);
+                    }
+                    if let Ok(handle) = up {
+                        up_handles.push(handle);
+                    }
+                    if let Ok(handle) = down {
+                        down_handles.push(handle);
+                    }
+                    upload_error = Some(format!("expert {expert}: upload failed"));
+                    break;
+                }
+            }
+        }
+        if let Some(error) = upload_error {
+            println!("grouped expert batch {}: {error}", dtype.name());
+        } else {
+            match backend.expert_grouped_batch(
+                &gate_handles,
+                &up_handles,
+                &down_handles,
+                &group_offsets,
+                &selection_rows,
+                &flat_input,
+                tokens,
+                hidden,
+                intermediate,
+                dtype_id,
+                block_bytes,
+                block_elements,
+                dtype_id,
+                block_bytes,
+                block_elements,
+            ) {
+                Ok(grouped) => {
+                    let mut exact = 0usize;
+                    let mut total = 0usize;
+                    let mut max_abs = 0.0f32;
+                    let mut first_mismatch: Option<(usize, usize, usize, f32, f32)> = None;
+                    let mut reference_error = None;
+                    for (selection, &token) in selection_rows.iter().enumerate() {
+                        let token = token as usize;
+                        let expert = groups
+                            .iter()
+                            .find(|(_, rows)| rows.contains(&token))
+                            .map(|(expert, _)| *expert)
+                            .expect("selection belongs to a group");
+                        let reference = match backend.expert_fused_batch(
+                            &[gate_handles[expert]],
+                            &[up_handles[expert]],
+                            &[down_handles[expert]],
+                            &inputs[token],
+                            hidden,
+                            intermediate,
+                            dtype_id,
+                            block_bytes,
+                            block_elements,
+                            dtype_id,
+                            block_bytes,
+                            block_elements,
+                        ) {
+                            Ok(reference) => reference,
+                            Err(error) => {
+                                reference_error =
+                                    Some(format!("fused expert batch error: {error}"));
+                                break;
+                            }
+                        };
+                        let row = &grouped[selection * hidden..(selection + 1) * hidden];
+                        for (col, (actual, expected)) in row.iter().zip(&reference).enumerate() {
+                            total += 1;
+                            if actual.to_bits() == expected.to_bits() {
+                                exact += 1;
+                            } else if first_mismatch.is_none() {
+                                first_mismatch = Some((selection, token, col, *actual, *expected));
+                            }
+                            max_abs = max_abs.max((actual - expected).abs());
+                        }
+                    }
+                    match reference_error {
+                        Some(error) => println!("grouped expert batch {}: {error}", dtype.name()),
+                        None => {
+                            println!(
+                                "grouped expert batch {}: max_abs_diff={max_abs} bit-exact {exact}/{total} len={} tokens={tokens} group_sizes=[1,4,1]",
+                                dtype.name(),
+                                grouped.len()
+                            );
+                            if exact != total {
+                                println!(
+                                    "grouped expert batch {}: first_mismatch={first_mismatch:?} (selection, token, col, grouped, fused)",
+                                    dtype.name()
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => println!("grouped expert batch {} error: {error}", dtype.name()),
+            }
+        }
+        for handle in gate_handles
+            .into_iter()
+            .chain(up_handles)
+            .chain(down_handles)
+        {
+            let _ = backend.free_raw(handle);
+        }
+    }
+}
+
 fn main() {
     let probe = bitinf_engine::cuda_backend::probe_cuda();
     println!("{probe:#?}");
@@ -167,5 +371,6 @@ fn main() {
             }
             Err(error) => println!("gdn state upload error: {error}"),
         }
+        probe_grouped_expert_batches(&backend);
     }
 }

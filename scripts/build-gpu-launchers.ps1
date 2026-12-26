@@ -52,6 +52,7 @@ $exports = @(
     "    bi_cuda_rms_norm_f32",
     "    bi_cuda_gdn_update",
     "    bi_cuda_gemv_f32_dual_device",
+    "    bi_cuda_gemv_f32_quad_device",
     "    bi_cuda_gemv_f32_multi_device",
     "    bi_cuda_gdn_update_device",
     "    bi_cuda_gdn_state_download"
