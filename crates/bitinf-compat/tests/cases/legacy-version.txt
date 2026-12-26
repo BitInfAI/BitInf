@@ -1,0 +1,1 @@
+@LEGACY@ 0.2.33 (build unknown; python 3.14.3 at /Users/supre/Documents/tmp/@LEGACY@/.venv-test/bin/python)
