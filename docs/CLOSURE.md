@@ -1,0 +1,87 @@
+# BitInf closure checklist
+
+Goal: Rust implementation covers the full old reference stack, and on the same
+Windows RTX 5090 host, same model/quantization and a clean environment, the core
+performance metrics beat the old stack by at least 10%.
+
+## Acceptance metrics
+
+Measured with one 13-token prompt, temperature 0, thinking off, expected output
+`Hello! How can I help you today?` (13 prompt tokens / 9 completion tokens,
+finish reason `stop`).
+
+| Metric | Old reference stack | Required target (>=10% better) |
+|---|---:|---:|
+| Warm TTFT | 0.047 s | <= 0.0423 s |
+| Warm per-token | 0.012 s | <= 0.0108 s |
+| Warm total | 0.140 s | <= 0.126 s |
+| Cold TTFT | 0.406 s | <= 0.3654 s |
+| Cold per-token | 0.035 s | <= 0.0315 s |
+| Cold total | 0.687 s | <= 0.6183 s |
+| Startup to listen | 219.58 s | <= 197.62 s |
+| Long prompt prefill | 5.406 s | <= 4.865 s |
+| Cancel first token | 2.703 s | <= 2.433 s |
+
+Also record peak GPU memory, host memory, fallback/OOM count, and output/stop
+equivalence. Final numbers must come from a clean host (no Ollama, no parallel
+benchmarks) and compare against the old stack in the same window.
+
+## Current measured position
+
+Latest verified Windows clean-ish runs (environment still varies):
+
+- `89f3fc25` P4 S2 MoE decode chain: warm TTFT 0.609 s / per-token 0.059 s /
+  total 1.125 s; fallback 0; output correct.
+- `4a3abdf0` P4 S2 HC read chain: warm TTFT 0.563 s / per-token 0.070 s; HC
+  device chain active.
+- `9024ccd5` / `ec05b2f2` MoE device top-k: MoE 29.65 -> 20.15 ms, decode total
+  66.64 -> 57.35 ms, per-token 0.0675 -> 0.058, TTFT 0.867 -> 0.755 s.
+- `8ac2637b` P1/A1 batched prefill: threshold 1.401 s from 1.636 s; GDN prefill
+  34.5 -> 20.1 ms/token.
+
+All are still slower than the old-stack 0.047 / 0.012 / 0.140 s; closure is **not
+achieved** yet.
+
+## Functional matrix
+
+| Area | Status | Evidence / remaining |
+|---|---|---|
+| Workspace tests | implemented | Mac 401+ engine tests; Windows 1552/0/9 at latest engine snapshot; keep 0 failures |
+| API chat/completions/responses/messages | implemented | local serve + parity cases |
+| Legacy /completion | implemented | BitInf-only extension |
+| Tools + OpenAI tool calls | implemented | `tools.rs` parse/recovery; drifted openers recovered |
+| Hy4 output dialect | partial | `hy4_dialect.rs`; final output auto-detected in HTTP finalizers; streaming SSE translation pending |
+| Ling-3.2 output dialect | partial | `ling32_dialect.rs`; final output auto-detected in HTTP finalizers; streaming SSE translation pending |
+| Inkling-2 output dialect | partial | `inkling_dialect.rs`; final output auto-detected in HTTP finalizers; streaming SSE translation pending |
+| DSML / JSON streaming OutputParser | partial | JSON wrapper recovery in `parse_output`; streaming `feed`/`finish` state machine missing |
+| JSON Schema validation | expanded | `pattern`, property counts, `uniqueItems`, exclusive bounds, `multipleOf`; tuple/dependencies still template-only |
+| MCP | partial | `mcp.rs` stdio client + `BITINF_MCP_STDIO` env wiring into serve state; HTTP transport, retry/cancel, image cache and automatic tool declaration pending |
+| Vision | partial | engine path exists; quantized weight decoding, vision+MTP combination pending |
+| MTP / speculative decode | partial | engine APIs and multi-layer tests; serve integration and batch verify pending |
+| Pack formats | implemented for target | IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS/IQ4_NL/Q2_0 grouped bit-exact probe; dense/MoE/GDN/QSA/hc/PLE |
+| Canonical file-backed per row | partial | file span support exists; no-fd per-row cache pending |
+| Windows desktop resources | implemented | MSVC `rc.exe` staging for non-ASCII paths; GNU `windres`; Windows verification pending |
+| Parity | partial | Mac 69/69; Windows needs reference checkout at tmp/reference for 69/69 |
+| MSVC build | partial | build.rs fixed for non-ASCII paths; full MSVC check blocked locally by ring toolchain; Windows native verification pending |
+| Final docs/site | ongoing | README/site de-branded; closure matrix is this file |
+
+## Pending performance work
+
+1. P4 remaining device-resident chains: attention, HC write/residual, GDN
+   alpha/beta, PLE, single stream/async copy, whole-token CUDA Graph.
+2. P5 MTP/spec decode: batch verify + rollback, target per-token 10-20 ms.
+3. P6 cold path: parallel/prefetch upload, pinned buffers, per-layer pipeline.
+4. P7 clean-host final comparison against old stack for all acceptance metrics.
+
+## Gates run before each snapshot
+
+```bash
+cargo fmt --all -- --check
+cargo test -p bitinf-engine
+cargo test -p bitinf-serve
+cargo check --workspace --tests --target x86_64-pc-windows-gnu
+bash scripts/check-gpu-kernels.sh
+```
+
+Also ensure zero forbidden legacy-name literals in the repository and no fallback
+or OOM on the real IQ3_S run.
