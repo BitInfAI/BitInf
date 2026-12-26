@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BitInf
+Comment=Local AI web UI in a native WebView window
+Exec=bitinf-desktop
+Icon=bitinf-desktop
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true
