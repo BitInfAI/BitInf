@@ -1,4 +1,4 @@
-//! Bounded CPU mixture-of-experts transformer forward adapter over a loaded
+﻿//! Bounded CPU mixture-of-experts transformer forward adapter over a loaded
 //! GGUF [`Model`], plus Qwen4-specific metadata/tensor recognition.
 //!
 //! # What runs
@@ -2595,7 +2595,7 @@ pub struct GdnMixer {
     conv_history: Vec<f32>,
 }
 
-fn gdn_gpu_enabled() -> bool {
+fn qwen4_gpu_dense_enabled() -> bool {
     std::env::var("BITINF_GPU_DENSE")
         .map(|value| {
             !matches!(
@@ -2610,6 +2610,20 @@ fn log_gdn_gpu_fallback(reason: &str) {
     static LOGGED: OnceLock<()> = OnceLock::new();
     if LOGGED.set(()).is_ok() {
         eprintln!("bitinf: GPU GDN fallback, using CPU: {reason}");
+    }
+}
+
+#[cfg(test)]
+/// Counts successful device HC reads so parity tests can assert the GPU path
+/// actually ran instead of silently falling back.
+static HC_DEVICE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn log_hc_device_chain_active() {
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    if LOGGED.set(()).is_ok() {
+        eprintln!(
+            "bitinf: HC device chain active (fused grouped-RMSNorm+down+SiLU+up+gate+inject read on device, one sync)"
+        );
     }
 }
 
@@ -3290,7 +3304,7 @@ impl GdnMixer {
             || config.state_size > 1024
             || !config.state_size.is_power_of_two()
             || config.value_heads > 128
-            || !gdn_gpu_enabled()
+            || !qwen4_gpu_dense_enabled()
             || self.qkv.bias_values().is_some()
             || self.z.bias_values().is_some()
         {
@@ -3659,7 +3673,7 @@ impl GdnMixer {
         let recurrence_start = std::time::Instant::now();
         let mut gpu_recurrent = None;
         let head_pairing = config.head_pairing;
-        if gdn_gpu_enabled() && state_size <= 1024 {
+        if qwen4_gpu_dense_enabled() && state_size <= 1024 {
             if let Some(backend) = crate::cuda_backend::global_gpu_backend() {
                 match backend.lock() {
                     Ok(mut gpu) => {
@@ -4100,6 +4114,10 @@ pub struct GatedResidual {
     down_linear: OnceLock<Linear>,
     up_linear: OnceLock<Linear>,
     inject_linear: OnceLock<Linear>,
+    /// Device handle of `norm` for the fused single-token read chain, uploaded
+    /// lazily on the first device read. Not shared with clones and freed on
+    /// drop (see the `Drop` impl).
+    norm_device: OnceLock<u64>,
 }
 
 impl Clone for GatedResidual {
@@ -4120,6 +4138,19 @@ impl Clone for GatedResidual {
             down_linear: clone_linear(&self.down_linear),
             up_linear: clone_linear(&self.up_linear),
             inject_linear: clone_linear(&self.inject_linear),
+            norm_device: OnceLock::new(),
+        }
+    }
+}
+
+impl Drop for GatedResidual {
+    fn drop(&mut self) {
+        if let Some(handle) = self.norm_device.get().copied() {
+            if let Some(backend) = crate::cuda_backend::global_gpu_backend() {
+                if let Ok(mut gpu) = backend.lock() {
+                    let _ = gpu.free_raw(handle);
+                }
+            }
         }
     }
 }
@@ -4230,6 +4261,7 @@ impl GatedResidual {
             down_linear: OnceLock::new(),
             up_linear: OnceLock::new(),
             inject_linear: OnceLock::new(),
+            norm_device: OnceLock::new(),
         })
     }
 
@@ -4427,6 +4459,97 @@ impl GatedResidual {
         self
     }
 
+    /// Upload the grouped-RMSNorm weight to the device once for the fused read
+    /// chain and return its handle.
+    fn ensure_norm_device(&self, gpu: &mut crate::cuda_backend::CudaBackend) -> Option<u64> {
+        if let Some(handle) = self.norm_device.get() {
+            return Some(*handle);
+        }
+        let byte_len = self.norm.len().checked_mul(std::mem::size_of::<f32>())?;
+        let bytes =
+            unsafe { std::slice::from_raw_parts(self.norm.as_ptr().cast::<u8>(), byte_len) };
+        let handle = gpu.upload_raw(bytes).ok()?;
+        match self.norm_device.set(handle) {
+            Ok(()) => Some(handle),
+            Err(_) => {
+                // Another thread initialized the cache first; keep its handle.
+                let _ = gpu.free_raw(handle);
+                self.norm_device.get().copied()
+            }
+        }
+    }
+
+    /// Fused single-token read on the GPU: grouped RMSNorm, down projection +
+    /// SiLU, up projection + sigmoid gate + stream mean, and the optional
+    /// inject projection all run as three kernels over device-resident
+    /// activation scratch; the residual is uploaded once and `[mixed | inject]`
+    /// comes back with one synchronize. Returns `None` when any precondition is
+    /// not met (GPU dense off, down/up below the host GPU-dense threshold, no
+    /// backend, upload failure) or the device call fails, so the caller runs
+    /// the unchanged host path. The read is stateless, so a failed attempt
+    /// leaves nothing to resynchronize.
+    fn read_device_chain(&self, residual: &[f32]) -> Option<GatedResidualRead> {
+        let config = self.config;
+        if !qwen4_gpu_dense_enabled() {
+            return None;
+        }
+        let hc = config.num_streams;
+        let hidden_size = config.hidden_size;
+        let low_rank = config.low_rank;
+        let hc_dim = hc.checked_mul(hidden_size)?;
+        if residual.len() != hc_dim {
+            return None;
+        }
+        let backend = crate::cuda_backend::global_gpu_backend()?;
+        let mut gpu = backend.lock().ok()?;
+        // The host path runs down and up through `Matrix::matvec`'s GPU route
+        // only above the GPU-dense switch/threshold; keep exactly that gate.
+        // The inject matrix is far below the threshold and previously ran on
+        // the host, so it is uploaded regardless of size once the chain runs.
+        let (down_handle, down_rows, down_cols) = self.down.gpu_handle_ready(&mut gpu)?;
+        if down_rows != low_rank || down_cols != hc_dim {
+            return None;
+        }
+        let (up_handle, up_rows, up_cols) = self.up.gpu_handle_ready(&mut gpu)?;
+        if up_rows != hc_dim || up_cols != low_rank {
+            return None;
+        }
+        let inject_handle = match &self.inject {
+            Some(inject_matrix) => {
+                let (handle, rows, cols) = inject_matrix.gpu_handle_ready_any_size(&mut gpu)?;
+                if rows != hc || cols != hc_dim {
+                    return None;
+                }
+                handle
+            }
+            None => 0,
+        };
+        let norm_handle = self.ensure_norm_device(&mut gpu)?;
+        let has_inject = self.inject.is_some();
+        let out_len = hidden_size + if has_inject { hc } else { 0 };
+        let mut out = vec![0.0f32; out_len];
+        gpu.hc_read_f32(
+            residual,
+            norm_handle,
+            down_handle,
+            up_handle,
+            inject_handle,
+            &mut out,
+            hc,
+            hidden_size,
+            low_rank,
+            config.rms_eps,
+            config.bf16_activations,
+        )
+        .ok()?;
+        let mixed = out[..hidden_size].to_vec();
+        let inject = has_inject.then(|| out[hidden_size..].to_vec());
+        #[cfg(test)]
+        HC_DEVICE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        log_hc_device_chain_active();
+        Some(GatedResidualRead { mixed, inject })
+    }
+
     /// Collapse the residual stack `[hc, D]` to the sub-layer input and injection
     /// logits.
     pub fn read(&self, residual: &[f32]) -> Result<GatedResidualRead, Qwen4ForwardError> {
@@ -4443,6 +4566,9 @@ impl GatedResidual {
                     residual.len()
                 ),
             });
+        }
+        if let Some(read) = self.read_device_chain(residual) {
+            return Ok(read);
         }
         let mut normalized = vec![0.0f32; hc_dim];
         for stream in 0..hc {
@@ -8205,6 +8331,210 @@ mod tests {
         let (input, expected) = step_reference(4, &mut reference_state, &mut reference_history);
         let actual = mixer.forward(&input).expect("GDN chain after batch");
         assert_close(&actual, &as_f64(&expected), 2e-3, "GDN chain token 4");
+    }
+
+    fn hc_test_max_diff(actual: &[f32], expected: &[f32]) -> f32 {
+        assert_eq!(actual.len(), expected.len(), "max diff length");
+        actual
+            .iter()
+            .zip(expected)
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn hc_test_round_bf16(value: f32) -> f32 {
+        let bits = value.to_bits();
+        if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+            return f32::from_bits((bits & 0xffff_0000) | 0x0040_0000);
+        }
+        let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+        f32::from_bits(rounded & 0xffff_0000)
+    }
+
+    /// Host f32 reference for `GatedResidual::read` with optional BF16
+    /// activation rounding.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_test_read_reference(
+        hc: usize,
+        hidden: usize,
+        low_rank: usize,
+        rms_eps: f32,
+        bf16: bool,
+        residual: &[f32],
+        norm: &[f32],
+        down: &[f32],
+        up: &[f32],
+        inject: Option<&[f32]>,
+    ) -> GatedResidualRead {
+        let hc_dim = hc * hidden;
+        let mut normalized = vec![0.0f32; hc_dim];
+        for stream in 0..hc {
+            let base = stream * hidden;
+            let mut sum_sq = 0.0f32;
+            for &value in &residual[base..base + hidden] {
+                sum_sq += value * value;
+            }
+            let scale = 1.0f32 / (sum_sq / hidden as f32 + rms_eps).sqrt();
+            for index in 0..hidden {
+                normalized[base + index] = residual[base + index] * scale * norm[base + index];
+            }
+        }
+        let activation: Vec<f32> = if bf16 {
+            normalized
+                .iter()
+                .map(|&value| hc_test_round_bf16(value))
+                .collect()
+        } else {
+            normalized.clone()
+        };
+        let down_values = gdn_test_matvec(down, low_rank, hc_dim, &activation);
+        let lo: Vec<f32> = down_values
+            .iter()
+            .map(|&acc| {
+                let value = acc / hc as f32;
+                let silu = value * (1.0f32 / (1.0f32 + (-value).exp()));
+                if bf16 {
+                    hc_test_round_bf16(silu)
+                } else {
+                    silu
+                }
+            })
+            .collect();
+        let up_values = gdn_test_matvec(up, hc_dim, low_rank, &lo);
+        let mut mixed = vec![0.0f32; hidden];
+        for stream in 0..hc {
+            let base = stream * hidden;
+            for index in 0..hidden {
+                mixed[index] += normalized[base + index]
+                    * (1.0f32 / (1.0f32 + (-up_values[base + index]).exp()));
+            }
+        }
+        for value in &mut mixed {
+            *value /= hc as f32;
+        }
+        let inject_values = inject.map(|weights| gdn_test_matvec(weights, hc, hc_dim, &activation));
+        GatedResidualRead {
+            mixed,
+            inject: inject_values,
+        }
+    }
+
+    /// The fused GPU hyper-connection read chain must match the scalar
+    /// reference for plain F32 and BF16-rounded activations, with and without
+    /// the inject projection (layer mixers vs the final output mixer). The
+    /// matrix sizes exceed the GPU dense threshold so the GPU path is the one
+    /// the CPU-only test configuration would pick. Skipped without CUDA.
+    #[test]
+    fn hc_read_device_chain_matches_scalar_reference_when_cuda_available() {
+        let backend = crate::cuda_backend::CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping HC device-chain parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        let device_reads_before = HC_DEVICE_READS.load(std::sync::atomic::Ordering::Relaxed);
+        const HC: usize = 4;
+        const HIDDEN: usize = 512;
+        const LOW_RANK: usize = 160;
+        const RMS_EPS: f32 = 1e-5;
+        let hc_dim = HC * HIDDEN;
+        assert!(
+            LOW_RANK * hc_dim >= 262_144,
+            "test geometry must cross the GPU dense threshold"
+        );
+        let norm: Vec<f32> = (0..hc_dim)
+            .map(|index| 1.0 - 0.5 * index as f32 / hc_dim as f32)
+            .collect();
+        let down = gdn_test_lcg(LOW_RANK * hc_dim, 21, 0.08);
+        let up = gdn_test_lcg(hc_dim * LOW_RANK, 22, 0.08);
+        let inject = gdn_test_lcg(HC * hc_dim, 23, 0.08);
+        let config = GatedResidualConfig {
+            num_streams: HC,
+            hidden_size: HIDDEN,
+            low_rank: LOW_RANK,
+            rms_eps: RMS_EPS,
+            bf16_activations: false,
+        };
+        let build = |inject: Option<Vec<f32>>| {
+            GatedResidual::new(
+                config,
+                norm.clone(),
+                Matrix::new(LOW_RANK, hc_dim, down.clone()).expect("HC down matrix"),
+                Matrix::new(hc_dim, LOW_RANK, up.clone()).expect("HC up matrix"),
+                inject.map(|values| Matrix::new(HC, hc_dim, values).expect("HC inject matrix")),
+            )
+            .expect("synthetic HC mixer")
+        };
+        for bf16 in [false, true] {
+            let mixer = if bf16 {
+                build(Some(inject.clone())).with_bf16_activations()
+            } else {
+                build(Some(inject.clone()))
+            };
+            let residual = gdn_test_lcg(hc_dim, 0x9100 + u64::from(bf16), 0.6);
+            let actual = mixer.read(&residual).expect("HC device read");
+            let expected = hc_test_read_reference(
+                HC,
+                HIDDEN,
+                LOW_RANK,
+                RMS_EPS,
+                bf16,
+                &residual,
+                &norm,
+                &down,
+                &up,
+                Some(&inject),
+            );
+            assert_close(
+                &actual.mixed,
+                &as_f64(&expected.mixed),
+                2e-3,
+                &format!("HC device read mixed bf16={bf16}"),
+            );
+            println!(
+                "HC device read mixed bf16={bf16}: max |diff| = {:.3e}",
+                hc_test_max_diff(&actual.mixed, &expected.mixed)
+            );
+            assert_close(
+                actual.inject.as_deref().expect("inject logits"),
+                &as_f64(expected.inject.as_deref().expect("expected inject")),
+                2e-3,
+                &format!("HC device read inject bf16={bf16}"),
+            );
+            println!(
+                "HC device read inject bf16={bf16}: max |diff| = {:.3e}",
+                hc_test_max_diff(
+                    actual.inject.as_deref().expect("inject logits"),
+                    expected.inject.as_deref().expect("expected inject"),
+                )
+            );
+        }
+        // Final mixer: no inject projection, packed output is just `mixed`.
+        let final_mixer = build(None);
+        let residual = gdn_test_lcg(hc_dim, 0x9200, 0.6);
+        let actual = final_mixer.read(&residual).expect("HC final device read");
+        let expected = hc_test_read_reference(
+            HC, HIDDEN, LOW_RANK, RMS_EPS, false, &residual, &norm, &down, &up, None,
+        );
+        assert!(actual.inject.is_none());
+        assert_close(
+            &actual.mixed,
+            &as_f64(&expected.mixed),
+            2e-3,
+            "HC final mixer read",
+        );
+        let device_reads_after = HC_DEVICE_READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            device_reads_after >= device_reads_before + 3,
+            "expected both BF16 variants and the inject-free final mixer to use the device read chain, got {} device reads",
+            device_reads_after - device_reads_before
+        );
+        println!(
+            "HC final mixer read: max |diff| = {:.3e}",
+            hc_test_max_diff(&actual.mixed, &expected.mixed)
+        );
     }
 
     #[test]

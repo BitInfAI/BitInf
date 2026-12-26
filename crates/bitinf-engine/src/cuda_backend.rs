@@ -103,6 +103,9 @@ pub const CUDA_KERNEL_NAMES: &[&str] = &[
     "bi_gdn_update",
     "bi_gdn_conv_l2norm",
     "bi_gdn_update_gated_norm",
+    "bi_hc_read_norm",
+    "bi_hc_read_down",
+    "bi_hc_read_up",
 ];
 
 /// C ABI symbols exported by the compiled CUDA launcher library and resolved
@@ -133,6 +136,7 @@ pub const CUDA_LAUNCHER_SYMBOLS: &[&str] = &[
     "bi_cuda_gdn_step_device",
     "bi_cuda_device_download",
     "bi_cuda_device_upload",
+    "bi_cuda_hc_read_f32",
 ];
 
 /// Typed failure of CUDA probing, validation, or device execution.
@@ -631,6 +635,22 @@ struct CudaLaunchFns {
     ) -> c_int,
     device_download: unsafe extern "C" fn(u64, *mut c_void, usize, *mut c_char, usize) -> c_int,
     device_upload: unsafe extern "C" fn(u64, *const c_void, usize, *mut c_char, usize) -> c_int,
+    hc_read_f32: unsafe extern "C" fn(
+        *const f32,
+        u64,
+        u64,
+        u64,
+        u64,
+        c_int,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        c_int,
+        *mut c_char,
+        usize,
+    ) -> c_int,
     softmax_f32: unsafe extern "C" fn(*const f32, *mut f32, c_int, *mut c_char, usize) -> c_int,
     attention_f32: unsafe extern "C" fn(
         *const f32,
@@ -847,6 +867,7 @@ impl CudaDynamicRuntime {
                 gdn_step_device: library.symbol("bi_cuda_gdn_step_device")?,
                 device_download: library.symbol("bi_cuda_device_download")?,
                 device_upload: library.symbol("bi_cuda_device_upload")?,
+                hc_read_f32: library.symbol("bi_cuda_hc_read_f32")?,
             }
         })
     }
@@ -1875,6 +1896,93 @@ impl CudaDynamicRuntime {
         Ok(())
     }
 
+    /// Fused hyper-connection (GatedResidual) read chain: grouped RMSNorm,
+    /// down + SiLU, inject projection and up + gate + stream mean on the device.
+    /// One H2D of the residual and one synchronize + D2H of the packed
+    /// `[mixed | inject]` output. `inject_handle == 0` selects the inject-free
+    /// final mixer.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_read_f32(
+        &self,
+        residual: &[f32],
+        norm_weight_handle: u64,
+        down_handle: u64,
+        up_handle: u64,
+        inject_handle: u64,
+        out: &mut [f32],
+        num_streams: usize,
+        hidden_size: usize,
+        low_rank: usize,
+        rms_eps: f32,
+        bf16_activations: bool,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "hc_read_f32";
+        if num_streams == 0 || hidden_size == 0 || low_rank == 0 {
+            return Err(CudaError::shape(
+                OP,
+                "streams, hidden_size, and low_rank must be nonzero".to_string(),
+            ));
+        }
+        let hc_dim = num_streams
+            .checked_mul(hidden_size)
+            .ok_or_else(|| CudaError::shape(OP, "streams * hidden_size overflowed".to_string()))?;
+        if residual.len() != hc_dim {
+            return Err(CudaError::shape(
+                OP,
+                format!("residual has {} values, expected {hc_dim}", residual.len()),
+            ));
+        }
+        let has_inject = inject_handle != 0;
+        let expected_out = hidden_size + if has_inject { num_streams } else { 0 };
+        if out.len() != expected_out {
+            return Err(CudaError::shape(
+                OP,
+                format!("output has {} values, expected {expected_out}", out.len()),
+            ));
+        }
+        if norm_weight_handle == 0 || down_handle == 0 || up_handle == 0 {
+            return Err(CudaError::shape(
+                OP,
+                "norm/down/up handles must be nonzero".to_string(),
+            ));
+        }
+        if !rms_eps.is_finite() || rms_eps <= 0.0 {
+            return Err(CudaError::invalid(
+                OP,
+                format!("rms_eps must be finite and positive, got {rms_eps}"),
+            ));
+        }
+        let num_streams_i = c_int::try_from(num_streams)
+            .map_err(|_| CudaError::shape(OP, format!("streams {num_streams} exceeds i32")))?;
+        let hidden_size_i = c_int::try_from(hidden_size)
+            .map_err(|_| CudaError::shape(OP, format!("hidden_size {hidden_size} exceeds i32")))?;
+        let low_rank_i = c_int::try_from(low_rank)
+            .map_err(|_| CudaError::shape(OP, format!("low_rank {low_rank} exceeds i32")))?;
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.hc_read_f32)(
+                residual.as_ptr(),
+                norm_weight_handle,
+                down_handle,
+                up_handle,
+                inject_handle,
+                c_int::from(has_inject),
+                out.as_mut_ptr(),
+                num_streams_i,
+                hidden_size_i,
+                low_rank_i,
+                rms_eps,
+                c_int::from(bf16_activations),
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(OP, code, &error_buffer));
+        }
+        Ok(())
+    }
+
     fn rms_norm_f32(&self, input: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, CudaError> {
         let n = c_int::try_from(input.len()).map_err(|_| {
             CudaError::shape("rms_norm_f32", format!("n {} exceeds i32", input.len()))
@@ -2066,6 +2174,24 @@ impl CudaDynamicRuntime {
 
     fn device_upload(&self, _handle: u64, _data: &[u8]) -> Result<(), CudaError> {
         Err(Self::unavailable("device_upload"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_read_f32(
+        &self,
+        _residual: &[f32],
+        _norm_weight_handle: u64,
+        _down_handle: u64,
+        _up_handle: u64,
+        _inject_handle: u64,
+        _out: &mut [f32],
+        _num_streams: usize,
+        _hidden_size: usize,
+        _low_rank: usize,
+        _rms_eps: f32,
+        _bf16_activations: bool,
+    ) -> Result<(), CudaError> {
+        Err(Self::unavailable("hc_read_f32"))
     }
 
     fn rms_norm_f32(
@@ -2711,6 +2837,44 @@ impl CudaBackend {
     pub fn device_upload(&self, handle: u64, data: &[u8]) -> Result<(), CudaError> {
         match self.device.as_ref() {
             Some(device) => device.runtime.device_upload(handle, data),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Run the fused hyper-connection read chain (grouped RMSNorm, down + SiLU,
+    /// inject and up + gate + stream mean) on the device. `inject_handle == 0`
+    /// selects the inject-free final mixer; `out` receives `[mixed | inject]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_read_f32(
+        &self,
+        residual: &[f32],
+        norm_weight_handle: u64,
+        down_handle: u64,
+        up_handle: u64,
+        inject_handle: u64,
+        out: &mut [f32],
+        num_streams: usize,
+        hidden_size: usize,
+        low_rank: usize,
+        rms_eps: f32,
+        bf16_activations: bool,
+    ) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.hc_read_f32(
+                residual,
+                norm_weight_handle,
+                down_handle,
+                up_handle,
+                inject_handle,
+                out,
+                num_streams,
+                hidden_size,
+                low_rank,
+                rms_eps,
+                bf16_activations,
+            ),
             None => Err(CudaError::Unavailable {
                 detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
             }),
@@ -3647,7 +3811,7 @@ mod tests {
                 "missing kernel {name}"
             );
         }
-        assert_eq!(CUDA_KERNEL_NAMES.len(), 17);
+        assert_eq!(CUDA_KERNEL_NAMES.len(), 20);
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_dual"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_quad"));
@@ -3666,6 +3830,9 @@ mod tests {
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gdn_update"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gdn_conv_l2norm"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gdn_update_gated_norm"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_hc_read_norm"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_hc_read_down"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_hc_read_up"));
         for symbol in CUDA_LAUNCHER_SYMBOLS {
             assert!(
                 CUDA_KERNEL_SOURCE.contains(symbol),
@@ -4512,6 +4679,166 @@ mod tests {
             state_h,
             history_h,
         ] {
+            let _ = backend.free_raw(handle);
+        }
+    }
+
+    fn hc_chain_round_bf16(value: f32) -> f32 {
+        let bits = value.to_bits();
+        if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+            return f32::from_bits((bits & 0xffff_0000) | 0x0040_0000);
+        }
+        let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+        f32::from_bits(rounded & 0xffff_0000)
+    }
+
+    /// Host f32 reference for one hyper-connection read in the same operation
+    /// order as `GatedResidual::read`'s scalar path.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_chain_host_read(
+        hc: usize,
+        hidden: usize,
+        low_rank: usize,
+        rms_eps: f32,
+        bf16: bool,
+        residual: &[f32],
+        norm: &[f32],
+        down: &[f32],
+        up: &[f32],
+        inject: Option<&[f32]>,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
+        let hc_dim = hc * hidden;
+        let mut normalized = vec![0.0f32; hc_dim];
+        for stream in 0..hc {
+            let base = stream * hidden;
+            let mut sum_sq = 0.0f32;
+            for &value in &residual[base..base + hidden] {
+                sum_sq += value * value;
+            }
+            let scale = 1.0f32 / (sum_sq / hidden as f32 + rms_eps).sqrt();
+            for index in 0..hidden {
+                normalized[base + index] = residual[base + index] * scale * norm[base + index];
+            }
+        }
+        let activation: Vec<f32> = if bf16 {
+            normalized
+                .iter()
+                .map(|&value| hc_chain_round_bf16(value))
+                .collect()
+        } else {
+            normalized.clone()
+        };
+        let down_values = gdn_chain_matvec(down, low_rank, hc_dim, &activation);
+        let lo: Vec<f32> = down_values
+            .iter()
+            .map(|&acc| {
+                let value = acc / hc as f32;
+                let silu = value * (1.0f32 / (1.0f32 + (-value).exp()));
+                if bf16 {
+                    hc_chain_round_bf16(silu)
+                } else {
+                    silu
+                }
+            })
+            .collect();
+        let up_values = gdn_chain_matvec(up, hc_dim, low_rank, &lo);
+        let mut mixed = vec![0.0f32; hidden];
+        for stream in 0..hc {
+            let base = stream * hidden;
+            for index in 0..hidden {
+                mixed[index] += normalized[base + index]
+                    * (1.0f32 / (1.0f32 + (-up_values[base + index]).exp()));
+            }
+        }
+        for value in &mut mixed {
+            *value /= hc as f32;
+        }
+        let inject_values =
+            inject.map(|weights| gdn_chain_matvec(weights, hc, hc_dim, &activation));
+        (mixed, inject_values)
+    }
+
+    /// Device parity for the fused hyper-connection read chain
+    /// (`bi_cuda_hc_read_f32`: grouped RMSNorm, down + SiLU, inject, up + gate +
+    /// stream mean) against the host f32 reference, with and without BF16
+    /// activations and with/without the inject projection. Skipped when no CUDA
+    /// device/launcher/module is available.
+    #[test]
+    fn hc_read_device_chain_matches_host_reference_when_cuda_available() {
+        let backend = CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping CUDA HC device-chain parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        const HC: usize = 4;
+        const HIDDEN: usize = 320;
+        const LOW_RANK: usize = 48;
+        const RMS_EPS: f32 = 1e-5;
+        let hc_dim = HC * HIDDEN;
+        let norm: Vec<f32> = (0..hc_dim)
+            .map(|index| 1.0 - 0.6 * index as f32 / hc_dim as f32)
+            .collect();
+        let down = gdn_chain_lcg(LOW_RANK * hc_dim, 0x1111_2222, 0.1);
+        let up = gdn_chain_lcg(hc_dim * LOW_RANK, 0x3333_4444, 0.1);
+        let inject = gdn_chain_lcg(HC * hc_dim, 0x5555_6666, 0.1);
+        let norm_h = gdn_chain_upload(&backend, &norm);
+        let down_h = gdn_chain_upload(&backend, &down);
+        let up_h = gdn_chain_upload(&backend, &up);
+        let inject_h = gdn_chain_upload(&backend, &inject);
+        let mut weights = vec![norm_h, down_h, up_h, inject_h];
+        for pass in 0..4usize {
+            let bf16 = pass % 2 == 1;
+            let has_inject = pass < 2;
+            let residual = gdn_chain_lcg(hc_dim, 0x7000 + pass as u64, 0.75);
+            let mut out = vec![0.0f32; HIDDEN + if has_inject { HC } else { 0 }];
+            backend
+                .hc_read_f32(
+                    &residual,
+                    norm_h,
+                    down_h,
+                    up_h,
+                    if has_inject { inject_h } else { 0 },
+                    &mut out,
+                    HC,
+                    HIDDEN,
+                    LOW_RANK,
+                    RMS_EPS,
+                    bf16,
+                )
+                .expect("device HC read");
+            let (expected_mixed, expected_inject) = hc_chain_host_read(
+                HC,
+                HIDDEN,
+                LOW_RANK,
+                RMS_EPS,
+                bf16,
+                &residual,
+                &norm,
+                &down,
+                &up,
+                has_inject.then_some(inject.as_slice()),
+            );
+            assert_f32_close(
+                &out[..HIDDEN],
+                &expected_mixed,
+                2e-4,
+                &format!("HC read mixed bf16={bf16} inject={has_inject}"),
+            );
+            match (&expected_inject, has_inject) {
+                (Some(expected), true) => assert_f32_close(
+                    &out[HIDDEN..],
+                    expected,
+                    1e-4,
+                    &format!("HC read inject bf16={bf16}"),
+                ),
+                (None, false) => assert_eq!(out.len(), HIDDEN),
+                _ => panic!("inject reference mismatch"),
+            }
+        }
+        for handle in weights.drain(..) {
             let _ = backend.free_raw(handle);
         }
     }

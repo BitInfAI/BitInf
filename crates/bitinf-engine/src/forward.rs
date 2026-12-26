@@ -509,6 +509,52 @@ impl Matrix {
         }
     }
 
+    /// Ensure this matrix has a device copy and return `(handle, rows, cols)`.
+    /// Applies the same GPU-dense switch and minimum element count as the GPU
+    /// path of [`Self::matvec`]; returns `None` when the matrix would stay on
+    /// the host.
+    pub(crate) fn gpu_handle_ready(
+        &self,
+        gpu: &mut crate::cuda_backend::CudaBackend,
+    ) -> Option<(u64, usize, usize)> {
+        if !Linear::gpu_dense_enabled()
+            || self.rows.saturating_mul(self.cols) < gpu_dense_min_elements()
+        {
+            return None;
+        }
+        self.gpu_handle_ready_any_size(gpu)
+    }
+
+    /// Like [`Self::gpu_handle_ready`] but without the minimum element count,
+    /// so small matrices consumed by a fused device kernel (for example the
+    /// hyper-connection inject projection) can also live on the device.
+    pub(crate) fn gpu_handle_ready_any_size(
+        &self,
+        gpu: &mut crate::cuda_backend::CudaBackend,
+    ) -> Option<(u64, usize, usize)> {
+        if !Linear::gpu_dense_enabled() || self.gpu_failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut handle_guard = self.gpu_handle.lock().ok()?;
+        if let Some(handle) = *handle_guard {
+            return Some((handle, self.rows, self.cols));
+        }
+        let byte_len = self.data.len().checked_mul(std::mem::size_of::<f32>())?;
+        let bytes =
+            unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast::<u8>(), byte_len) };
+        match gpu.upload_raw(bytes) {
+            Ok(handle) => {
+                *handle_guard = Some(handle);
+                Some((handle, self.rows, self.cols))
+            }
+            Err(error) => {
+                self.gpu_failed.store(true, Ordering::Relaxed);
+                Linear::log_gpu_dense_fallback(&error.to_string());
+                None
+            }
+        }
+    }
+
     /// Matrix-vector product: `[rows, cols] * [cols] -> [rows]`, accumulating in
     /// ascending column order. Large products may run on Metal when acceleration
     /// is enabled and available; results then match the scalar reference within

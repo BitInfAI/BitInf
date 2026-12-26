@@ -60,7 +60,8 @@ $exports = @(
     "    bi_cuda_gemv_f32_device_input",
     "    bi_cuda_gdn_step_device",
     "    bi_cuda_device_download",
-    "    bi_cuda_device_upload"
+    "    bi_cuda_device_upload",
+    "    bi_cuda_hc_read_f32"
 )
 Set-Content -Path $def -Value $exports -Encoding ASCII
 $commands = @(

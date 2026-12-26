@@ -1225,6 +1225,157 @@ extern "C" __global__ void bi_gdn_update_gated_norm(
         dot_value * scale * norm_weight[column] * gate;
 }
 
+// Round an F32 value to BF16 precision (round-to-nearest-even), matching
+// `round_bf16` in qwen4_forward.rs: NaNs stay quiet NaNs with the low mantissa
+// bits preserved as the Rust reference does.
+__device__ inline float bi_hc_round_bf16(float value) {
+    unsigned int bits = __float_as_uint(value);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return __uint_as_float((bits & 0xffff0000u) | 0x00400000u);
+    }
+    unsigned int rounded = bits + 0x7fffu + ((bits >> 16) & 1u);
+    return __uint_as_float(rounded & 0xffff0000u);
+}
+
+// Hyper-connection (GatedResidual) read chain, kernel 1: per-stream grouped
+// RMSNorm. One block owns one residual stream; the mean square is reduced with
+// a block tree like the GEMV kernels. `xn` is the unrounded F32 normalized
+// stream (used for gating and the stream mean), `act` is `xn` rounded to BF16
+// when `bf16_activations` is set (the activation contract used by the down and
+// inject projections).
+extern "C" __global__ void bi_hc_read_norm(
+    const float *residual,
+    const float *norm_weight,
+    float *xn,
+    float *act,
+    int num_streams,
+    int hidden_size,
+    float rms_eps,
+    int bf16_activations)
+{
+    int stream = (int)blockIdx.x;
+    int column = (int)threadIdx.x;
+    if (stream >= num_streams) {
+        return;
+    }
+    int base = stream * hidden_size;
+    float local = 0.0f;
+    for (int i = column; i < hidden_size; i += blockDim.x) {
+        float value = residual[base + i];
+        local += value * value;
+    }
+    extern __shared__ float shared[];
+    shared[column] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (column < stride) {
+            shared[column] += shared[column + stride];
+        }
+        __syncthreads();
+    }
+    float scale = 1.0f / sqrtf(shared[0] / (float)hidden_size + rms_eps);
+    for (int i = column; i < hidden_size; i += blockDim.x) {
+        float value = residual[base + i] * scale * norm_weight[base + i];
+        xn[base + i] = value;
+        act[base + i] = bf16_activations ? bi_hc_round_bf16(value) : value;
+    }
+}
+
+// Hyper-connection read chain, kernel 2: down projection (block row < low_rank)
+// and inject projection (the following `num_streams` rows) over the shared
+// activation, using the same one-block-per-row tree reduction as bi_gemv_f32.
+// A down row is scaled by 1/num_streams and activated with SiLU (rounded to
+// BF16 when enabled); inject rows are written unchanged.
+extern "C" __global__ void bi_hc_read_down(
+    const float *act,
+    const float *down,
+    const float *inject,
+    float *lo,
+    float *inject_out,
+    int low_rank,
+    int num_streams,
+    int hidden_size,
+    int bf16_activations)
+{
+    int row = (int)blockIdx.x;
+    int column = (int)threadIdx.x;
+    int hc_dim = num_streams * hidden_size;
+    bool is_down = row < low_rank;
+    if (!is_down && (inject == nullptr || inject_out == nullptr || row >= low_rank + num_streams)) {
+        return;
+    }
+    const float *weights = is_down
+        ? down + (long long)row * hc_dim
+        : inject + (long long)(row - low_rank) * hc_dim;
+    float local = 0.0f;
+    for (int col = column; col < hc_dim; col += blockDim.x) {
+        local += weights[col] * act[col];
+    }
+    extern __shared__ float shared[];
+    shared[column] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (column < stride) {
+            shared[column] += shared[column + stride];
+        }
+        __syncthreads();
+    }
+    if (column == 0) {
+        if (is_down) {
+            float value = shared[0] / (float)num_streams;
+            float silu = value * (1.0f / (1.0f + expf(-value)));
+            lo[row] = bf16_activations ? bi_hc_round_bf16(silu) : silu;
+        } else {
+            inject_out[row - low_rank] = shared[0];
+        }
+    }
+}
+
+// Hyper-connection read chain, kernel 3: up projection (one block per hidden
+// element, looping over the residual streams in ascending order), sigmoid
+// stream gate, stream mean and division by num_streams. The per-row dot
+// reduction matches bi_gemv_f32 so the result agrees with the previous GPU
+// up-projection path up to launch-independent rounding.
+extern "C" __global__ void bi_hc_read_up(
+    const float *xn,
+    const float *up,
+    const float *lo,
+    float *mixed,
+    int num_streams,
+    int hidden_size,
+    int low_rank)
+{
+    int column = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (column >= hidden_size) {
+        return;
+    }
+    extern __shared__ float shared[];
+    float total = 0.0f;
+    for (int stream = 0; stream < num_streams; ++stream) {
+        int row = stream * hidden_size + column;
+        const float *weights = up + (long long)row * low_rank;
+        float local = 0.0f;
+        for (int k = tid; k < low_rank; k += blockDim.x) {
+            local += weights[k] * lo[k];
+        }
+        shared[tid] = local;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                shared[tid] += shared[tid + stride];
+            }
+            __syncthreads();
+        }
+        float gate = 1.0f / (1.0f + expf(-shared[0]));
+        total += xn[row] * gate;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        mixed[column] = total / (float)num_streams;
+    }
+}
+
 #ifndef __CUDA_ARCH__
 // Host-side C ABI launchers (CUDA Driver API).
 //
@@ -1271,6 +1422,9 @@ struct BiCudaState {
     CUfunction gdn_update;
     CUfunction gdn_conv_l2norm;
     CUfunction gdn_update_gated_norm;
+    CUfunction hc_read_norm;
+    CUfunction hc_read_down;
+    CUfunction hc_read_up;
     CUdevice device;
     CUcontext context;
     CUdeviceptr scratch_in;
@@ -1319,6 +1473,9 @@ void bi_cuda_reset_functions() {
     bi_cuda_state.gemv_multi = nullptr;
     bi_cuda_state.gdn_conv_l2norm = nullptr;
     bi_cuda_state.gdn_update_gated_norm = nullptr;
+    bi_cuda_state.hc_read_norm = nullptr;
+    bi_cuda_state.hc_read_down = nullptr;
+    bi_cuda_state.hc_read_up = nullptr;
 }
 
 int bi_cuda_ensure_context(char *errbuf, size_t errlen) {
@@ -1436,7 +1593,7 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         bi_cuda_unload_module();
         return failure;
     }
-    const char *names[17] = {
+    const char *names[20] = {
         "bi_gemv_f32",
         "bi_matmul_f32",
         "bi_gemv_quant_raw",
@@ -1454,8 +1611,11 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         "bi_gemv_f32_multi",
         "bi_gdn_conv_l2norm",
         "bi_gdn_update_gated_norm",
+        "bi_hc_read_norm",
+        "bi_hc_read_down",
+        "bi_hc_read_up",
     };
-    CUfunction *slots[17] = {
+    CUfunction *slots[20] = {
         &bi_cuda_state.gemv,
         &bi_cuda_state.matmul,
         &bi_cuda_state.quant_gemv,
@@ -1473,8 +1633,11 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         &bi_cuda_state.gemv_multi,
         &bi_cuda_state.gdn_conv_l2norm,
         &bi_cuda_state.gdn_update_gated_norm,
+        &bi_cuda_state.hc_read_norm,
+        &bi_cuda_state.hc_read_down,
+        &bi_cuda_state.hc_read_up,
     };
-    for (int i = 0; i < 17; ++i) {
+    for (int i = 0; i < 20; ++i) {
         result = cuModuleGetFunction(slots[i], bi_cuda_state.module, names[i]);
         if (result != CUDA_SUCCESS) {
             int failure = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, names[i], result);
@@ -2221,6 +2384,103 @@ extern "C" int bi_cuda_gdn_step_device(
                             update_params, nullptr);
     if (result != CUDA_SUCCESS) {
         return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(gdn_update_gated_norm)", result);
+    }
+    return BI_LAUNCH_OK;
+}
+
+// Fused single-token hyper-connection (GatedResidual) read chain: grouped
+// RMSNorm -> down projection + SiLU -> up projection + sigmoid gate + stream
+// mean, with the optional inject projection computed alongside the down
+// projection over the same normalized activation. The residual is uploaded
+// once, all intermediates stay in module scratch, and only the packed result
+// `[mixed | inject]` is copied back after a single synchronize. The kernel
+// parameter buffers carry only scalars; every weight and intermediate is a
+// device pointer, so the chain adds no per-projection host round trips.
+extern "C" int bi_cuda_hc_read_f32(
+    const float *residual,
+    unsigned long long norm_weight_handle,
+    unsigned long long down_handle,
+    unsigned long long up_handle,
+    unsigned long long inject_handle,
+    int has_inject,
+    float *out,
+    int num_streams,
+    int hidden_size,
+    int low_rank,
+    float rms_eps,
+    int bf16_activations,
+    char *errbuf,
+    size_t errlen) {
+    if (bi_cuda_state.hc_read_norm == nullptr || bi_cuda_state.hc_read_down == nullptr ||
+        bi_cuda_state.hc_read_up == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA HC read kernels are not loaded");
+    }
+    if (residual == nullptr || norm_weight_handle == 0 || down_handle == 0 || up_handle == 0 ||
+        out == nullptr || num_streams <= 0 || hidden_size <= 0 || low_rank <= 0 ||
+        (has_inject != 0 && inject_handle == 0) || !(rms_eps > 0.0f)) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_hc_read_f32: invalid arguments");
+    }
+    long long hc_dim_ll = (long long)num_streams * (long long)hidden_size;
+    if (hc_dim_ll > 2147483647LL) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_hc_read_f32: residual elements exceed i32");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    int hc_dim = (int)hc_dim_ll;
+    int inject_rows = has_inject != 0 ? num_streams : 0;
+    size_t residual_bytes = (size_t)hc_dim * sizeof(float);
+    size_t lo_bytes = (size_t)low_rank * sizeof(float);
+    size_t scratch_in_needed = 3 * residual_bytes + lo_bytes;
+    int status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_in, &bi_cuda_state.scratch_in_bytes,
+                                        scratch_in_needed, "scratch HC read input", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    size_t out_bytes = ((size_t)hidden_size + (size_t)inject_rows) * sizeof(float);
+    status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_out, &bi_cuda_state.scratch_out_bytes,
+                                    out_bytes, "scratch HC read output", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    CUdeviceptr d_residual = bi_cuda_state.scratch_in;
+    CUdeviceptr d_xn = d_residual + residual_bytes;
+    CUdeviceptr d_act = d_xn + residual_bytes;
+    CUdeviceptr d_lo = d_act + residual_bytes;
+    CUdeviceptr d_norm = (CUdeviceptr)norm_weight_handle;
+    CUdeviceptr d_down = (CUdeviceptr)down_handle;
+    CUdeviceptr d_up = (CUdeviceptr)up_handle;
+    CUdeviceptr d_inject = (CUdeviceptr)inject_handle;
+    CUdeviceptr d_mixed = bi_cuda_state.scratch_out;
+    CUdeviceptr d_inject_out = d_mixed + (size_t)hidden_size * sizeof(float);
+    CUresult copy_result = cuMemcpyHtoD(d_residual, residual, residual_bytes);
+    if (copy_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(hc residual)", copy_result);
+    }
+    size_t shared_bytes = 256 * sizeof(float);
+    void *norm_params[] = {&d_residual, &d_norm, &d_xn, &d_act, &num_streams, &hidden_size, &rms_eps, &bf16_activations};
+    CUresult result = cuLaunchKernel(bi_cuda_state.hc_read_norm, (unsigned int)num_streams, 1, 1,
+                                     256, 1, 1, shared_bytes, nullptr, norm_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(hc_read_norm)", result);
+    }
+    int down_rows = low_rank + inject_rows;
+    void *down_params[] = {&d_act, &d_down, &d_inject, &d_lo, &d_inject_out, &low_rank, &num_streams, &hidden_size, &bf16_activations};
+    result = cuLaunchKernel(bi_cuda_state.hc_read_down, (unsigned int)down_rows, 1, 1,
+                            256, 1, 1, shared_bytes, nullptr, down_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(hc_read_down)", result);
+    }
+    void *up_params[] = {&d_xn, &d_up, &d_lo, &d_mixed, &num_streams, &hidden_size, &low_rank};
+    result = cuLaunchKernel(bi_cuda_state.hc_read_up, (unsigned int)hidden_size, 1, 1,
+                            256, 1, 1, shared_bytes, nullptr, up_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(hc_read_up)", result);
+    }
+    CUresult sync_result = cuCtxSynchronize();
+    if (sync_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(hc read)", sync_result);
+    }
+    copy_result = cuMemcpyDtoH(out, d_mixed, out_bytes);
+    if (copy_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(hc read out)", copy_result);
     }
     return BI_LAUNCH_OK;
 }
