@@ -1,0 +1,211 @@
+# Rust migration plan: terminal (Python)
+
+1 package, 436 source files (129810 lines), 988 test files, 0 UI files, grouped into 17 units.
+
+| Ready | Caution | Blocked | Keep in source language |
+| ---: | ---: | ---: | ---: |
+| 7 | 9 | 1 | 0 |
+
+## Start here
+
+Check runtime dependencies and side effects before porting. Priority combines readiness, loops, tests and size. Test counts show direct runtime imports.
+
+| # | Unit | Status | Next step | Lines | Priority | Readiness | Tests | Bridge | Main risks |
+| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | `tools/image/gate/noise/` | ready | review | 106 | 81 | 74 | 1 | PyO3 | String offsets and slicing (2); Integer width and overflow (10); State outside the arguments (globals, environment) (9) |
+| 2 | `tools/image/` | ready | review | 298 | 71 | 81 | 1 | PyO3 | String offsets and slicing (4); Dynamic typing (2); Number semantics (6) |
+| 3 | `tools/image/sdcpp_noise/` | ready | review | 76 | 70 | 91 | 0 | PyO3 | String offsets and slicing (1); State outside the arguments (globals, environment) (7); Exceptions (2) |
+
+### `tools/image/gate/noise/`
+
+106 lines in 2 files, full import wave 0, priority 81, readiness 74, bridge **PyO3**.
+
+- Leaf: imports no other unit.
+- 1 test file imports it directly.
+- String offsets and slicing x2: `tools/image/gate/noise/make_sin_exceptions.py:55`, `tools/image/gate/noise/make_sin_exceptions.py:56`
+- Integer width and overflow x10: `tools/image/gate/noise/make_sin_exceptions.py:25`, `tools/image/gate/noise/make_sin_exceptions.py:43`, `tools/image/gate/noise/make_sin_exceptions.py:63`
+- State outside the arguments (globals, environment) x9: `tools/image/gate/noise/make_sin_exceptions.py:75`, `tools/image/gate/noise/make_tables.py:34`, `tools/image/gate/noise/make_tables.py:35`
+- Division and modulo x5: `tools/image/gate/noise/make_tables.py:20`, `tools/image/gate/noise/make_tables.py:21`, `tools/image/gate/noise/make_tables.py:23`
+- Dynamic typing x3: `tools/image/gate/noise/make_sin_exceptions.py:40`, `tools/image/gate/noise/make_tables.py:12`, `tools/image/gate/noise/make_tables.py:17`
+- Number semantics x11: `tools/image/gate/noise/make_sin_exceptions.py:43`, `tools/image/gate/noise/make_sin_exceptions.py:46`, `tools/image/gate/noise/make_sin_exceptions.py:47`
+- Exceptions x1: `tools/image/gate/noise/make_sin_exceptions.py:80`
+
+### `tools/image/`
+
+298 lines in 2 files, full import wave 0, priority 71, readiness 81, bridge **PyO3**.
+
+- 1 PyPI dependency not in the crate table: check it by hand.
+- Leaf: imports no other unit.
+- 1 test file imports it directly.
+- String offsets and slicing x4: `tools/image/qimage.py:180`, `tools/image/qimage.py:196`, `tools/image/qimage.py:217`
+- Dynamic typing x2: `tools/image/install.py:26`, `tools/image/qimage.py:220`
+- Number semantics x6: `tools/image/install.py:26`, `tools/image/qimage.py:80`, `tools/image/qimage.py:88`
+- Exceptions x4: `tools/image/install.py:28`, `tools/image/install.py:34`, `tools/image/qimage.py:126`
+
+### `tools/image/sdcpp_noise/`
+
+76 lines in 1 file, full import wave 0, priority 70, readiness 91, bridge **PyO3**.
+
+- Leaf: imports no other unit.
+- String offsets and slicing x1: `tools/image/sdcpp_noise/apply.py:52`
+- State outside the arguments (globals, environment) x7: `tools/image/sdcpp_noise/apply.py:84`, `tools/image/sdcpp_noise/apply.py:85`, `tools/image/sdcpp_noise/apply.py:86`
+- Exceptions x2: `tools/image/sdcpp_noise/apply.py:71`, `tools/image/sdcpp_noise/apply.py:91`
+
+## Why these picks, and what is left to decide
+
+- `tools/image/gate/noise/`: Pick 1 of 3: priority 81, readiness 74, 106 lines, status ready. Runtime wave 0. Review the flagged boundaries before recording.
+  - Check for shared state on this path. Compare repeated calls and a fresh run.
+  - 1 of 8 exports cannot cross the bridge as declared: `bridge` keeps it in the original and says why.
+  - Look at `tools/image/gate/noise/make_sin_exceptions.py:75`, `tools/image/gate/noise/make_sin_exceptions.py:55`, `tools/image/gate/noise/make_sin_exceptions.py:56`.
+- `tools/image/`: Pick 2 of 3: priority 71, readiness 81, 298 lines, status ready. Runtime wave 0. Review the flagged boundaries before recording.
+  - Within 1 priority points of `tools/image/sdcpp_noise/`: the scores do not tell them apart. Ask which the user needs first.
+  - No Rust crate is known for `setup`: find one, or port it first.
+  - 1 of 16 exports cannot cross the bridge as declared: `bridge` keeps it in the original and says why.
+  - Look at `tools/image/qimage.py:180`, `tools/image/qimage.py:196`, `tools/image/qimage.py:217`.
+- `tools/image/sdcpp_noise/`: Pick 3 of 3: priority 70, readiness 91, 76 lines, status ready. Runtime wave 0. Review the flagged boundaries before recording.
+  - Check for shared state on this path. Compare repeated calls and a fresh run.
+  - 3 of 4 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why.
+  - Look at `tools/image/sdcpp_noise/apply.py:84`, `tools/image/sdcpp_noise/apply.py:52`.
+- `integrations/harness/`: Defer this unit until the checks below are resolved. Runtime wave 0.
+  - `BridgeError` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.
+  - Check for shared state on this path. Compare repeated calls and a fresh run.
+  - Check for time or randomness on this path. Pin those inputs before recording.
+  - Check concurrent access and verify ordering under repeated runs.
+  - Compare arguments after each call as well as the return value.
+  - Capture and compare stdout. Check constructor output separately from class replay.
+  - 17 of 44 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why.
+  - Look at `integrations/harness/_bridge.py:44`, `integrations/harness/bridge_e2e.py:49`, `integrations/harness/_bridge.py:139`, `integrations/harness/_bridge.py:70`, `integrations/harness/tool_flow_e2e.py:213`.
+- `tools/dflash2/`: Defer this unit until the checks below are resolved. Runtime wave 1. Check `ref/` first.
+  - `Embed` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.
+  - Runtime dependency `ref/`. Resolve the blocker or isolate this dependency behind a data-only interface.
+  - Runtime dependency `ref/`. Resolve the missing imports and check the dependency order again.
+  - Runtime dependency `ref/`. Trace one entry through the cycle and test that boundary before splitting it.
+  - Check for shared state on this path. Compare repeated calls and a fresh run.
+  - Check for time or randomness on this path. Pin those inputs before recording.
+  - Runtime dependency `ref/`. Check concurrent access and verify ordering under repeated runs.
+  - Runtime dependency `ref/`. Compare arguments after each call as well as the return value.
+  - Capture and compare stdout. Check constructor output separately from class replay.
+  - No Rust crate is known for `safetensors`, `torch`: find one, or port them first.
+  - 9 of 19 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why.
+  - Look at `tools/dflash2/check_metal_dump.py:24`, `tools/dflash2/mk_parity_case.py:21`, the legacy control manifest, `tools/dflash2/check_metal_dump.py:33`, `tools/dflash2/orch.py:24`.
+- `tools/hip/`: Defer this unit until the checks below are resolved. Runtime wave 1. Check `ref/` first.
+  - `main` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.
+  - Runtime dependency `ref/`. Resolve the blocker or isolate this dependency behind a data-only interface.
+  - Runtime dependency `ref/`. Resolve the missing imports and check the dependency order again.
+  - Runtime dependency `ref/`. Verify the external package boundary before choosing a Rust replacement.
+  - Runtime dependency `ref/`. Trace one entry through the cycle and test that boundary before splitting it.
+  - Check for shared state on this path. Compare repeated calls and a fresh run.
+  - Check for time or randomness on this path. Pin those inputs before recording.
+  - Runtime dependency `ref/`. Check concurrent access and verify ordering under repeated runs.
+  - Runtime dependency `ref/`. Compare arguments after each call as well as the return value.
+  - Runtime dependency `ref/`. Capture and compare stdout. Check constructor output separately from class replay.
+  - 5 of 7 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why.
+  - Look at `tools/hip/bench_prefill.py:19`, `tools/hip/dll_closure.py:107`, the legacy control manifest, `tools/hip/bench_prefill.py:35`, `tools/hip/bench_prefill.py:39`.
+- `tools/image/gate/`: Defer this unit until the checks below are resolved. Runtime wave 1. Check `ref/`, `tools/image/` first.
+  - `load` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.
+  - Runtime dependency `ref/`. Resolve the blocker or isolate this dependency behind a data-only interface.
+  - Runtime dependency `ref/`. Resolve the missing imports and check the dependency order again.
+  - Runtime dependency `ref/`. Verify the external package boundary before choosing a Rust replacement.
+  - Runtime dependency `ref/`. Trace one entry through the cycle and test that boundary before splitting it.
+  - Check for shared state on this path. Compare repeated calls and a fresh run.
+  - Check for time or randomness on this path. Pin those inputs before recording.
+  - Check concurrent access and verify ordering under repeated runs.
+  - Compare arguments after each call as well as the return value.
+  - Capture and compare stdout. Check constructor output separately from class replay.
+  - 37 of 100 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why.
+  - Look at `tools/image/gate/sampler_ref.py:48`, `tools/image/gate/stage_cmp.py:14`, the legacy control manifest, `tools/image/gate/build_sd.py:25`, `tools/image/gate/build_sd.py:47`.
+- `tools/par/`: Defer this unit until the checks below are resolved. Runtime wave 1. Check `ref/` first.
+  - Runtime dependency `ref/`. `Cancelled` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.
+  - Runtime dependency `ref/`. Resolve the blocker or isolate this dependency behind a data-only interface.
+  - Runtime dependency `ref/`. Resolve the missing imports and check the dependency order again.
+  - Runtime dependency `ref/`. Verify the external package boundary before choosing a Rust replacement.
+  - Runtime dependency `ref/`. Trace one entry through the cycle and test that boundary before splitting it.
+  - Check for shared state on this path. Compare repeated calls and a fresh run.
+  - Check for time or randomness on this path. Pin those inputs before recording.
+  - Runtime dependency `ref/`. Check concurrent access and verify ordering under repeated runs.
+  - Runtime dependency `ref/`. Compare arguments after each call as well as the return value.
+  - Capture and compare stdout. Check constructor output separately from class replay.
+  - 1 of 4 exports cannot cross the bridge as declared: `bridge` keeps it in the original and says why.
+  - Look at the legacy CLI launcher, the legacy control autotuner, the legacy control manifest, `tools/par/both.py:5`, `tools/par/e00.py:8`.
+- `deferred`: 3 more units deferred due to parse errors, export name collisions or dependencies marked keep or blocked.
+
+## Order by package
+
+The full import wave includes type-only dependencies. Use the runtime plan under Start here for port order.
+
+### 1. terminal (`.`, portable, 988 test files)
+
+| Full import wave | Unit | Status | Lines | Readiness | Bridge | Main risks |
+| ---: | --- | --- | ---: | ---: | --- | --- |
+| 0 | `tools/image/sdcpp_native/` | caution | 62 | 100 | PyO3 | State outside the arguments (globals, environment) (1); Exceptions (1) |
+| 0 | `tools/image/sdcpp_vae/` | caution | 150 | 95 | PyO3 | State outside the arguments (globals, environment) (3); Exceptions (2) |
+| 0 | `ref/tqp/` | ready | 30 | 93 | PyO3 | String offsets and slicing (1); State outside the arguments (globals, environment) (4) |
+| 0 | `tools/image/sdcpp_dit/` | caution | 318 | 91 | PyO3 | State outside the arguments (globals, environment) (3); Exceptions (3) |
+| 0 | `tools/image/sdcpp_noise/` | ready | 76 | 91 | PyO3 | String offsets and slicing (1); State outside the arguments (globals, environment) (7) |
+| 0 | `tools/image/` | ready | 298 | 81 | PyO3 | String offsets and slicing (4); Dynamic typing (2) |
+| 0 | `tools/image/gate/noise/` | ready | 106 | 74 | PyO3 | String offsets and slicing (2); Integer width and overflow (10) |
+| 0 | `integrations/harness/` | caution | 1419 | 0 | PyO3 | String offsets and slicing (29); Regex features the `regex` crate lacks (6) |
+| 0 | `ref/` | blocked | 119148 | 0 | PyO3 | String offsets and slicing (2118); Hash iteration order (776) |
+| 0 | `tools/qwen35/` | caution | 1239 | 0 | PyO3 | String offsets and slicing (73); Hash iteration order (1) |
+| 1 | legacy CLI entry | ready | 52 | 85 | PyO3 | String offsets and slicing (3); State outside the arguments (globals, environment) (4) |
+| 1 | `tools/par/` | ready | 243 | 62 | PyO3 | String offsets and slicing (12); State outside the arguments (globals, environment) (38) |
+| 1 | `tools/hip/` | ready | 356 | 51 | PyO3 | String offsets and slicing (5); Regex features the `regex` crate lacks (3) |
+| 1 | `tools/dflash2/` | caution | 645 | 31 | PyO3 | String offsets and slicing (38); State outside the arguments (globals, environment) (31) |
+| 1 | `tools/vision/own/` | caution | 1108 | 3 | PyO3 | String offsets and slicing (15); Hash iteration order (5) |
+| 1 | `tools/image/gate/` | caution | 3000 | 0 | PyO3 | String offsets and slicing (230); numpy array parameters (40) |
+| 1 | `tools/trellis/` | caution | 1560 | 0 | PyO3 | String offsets and slicing (90); Hash iteration order (13) |
+
+## PyPI dependencies
+
+| Package | Units | Rust | Fit | Note |
+| --- | ---: | --- | --- | --- |
+| `safetensors` | 2 | ? | unknown |  |
+| `setup` | 2 | ? | unknown |  |
+| `tokenizers` | 2 | ? | unknown |  |
+| `torch` | 2 | ? | unknown |  |
+| `certifi` | 1 | ? | unknown |  |
+| `compression` | 1 | ? | unknown |  |
+| `conversion` | 1 | ? | unknown |  |
+| `convert-hf-to-gguf` | 1 | ? | unknown |  |
+| `feed-tool` | 1 | ? | unknown |  |
+| `gguf` | 1 | ? | unknown |  |
+| `inkling-probe-prompts` | 1 | ? | unknown |  |
+| `jsonschema` | 1 | ? | unknown |  |
+| `psutil` | 1 | ? | unknown |  |
+| `referencing` | 1 | ? | unknown |  |
+| `textual` | 1 | ? | unknown |  |
+| `tiktoken` | 1 | ? | unknown |  |
+| `truststore` | 1 | ? | unknown |  |
+| `zstandard` | 1 | ? | unknown |  |
+| `numpy` | 7 | ndarray | partial | Broadcasting and dtype rules differ; check numerics. |
+| `pil` | 4 | image | partial |  |
+| `regex` | 2 | fancy-regex | partial | Python `regex` features beyond fancy-regex need checks. |
+| `scipy` | 1 | ndarray, statrs | partial |  |
+| `jinja2` | 1 | minijinja | good | Same template language, by Jinja's author. |
+| `rich` | 1 | owo-colors, anstream | good |  |
+
+## Blocked
+
+- `ref/`: Uses dynamic code (eval, code built at runtime or computed imports).
+
+## Risk guide
+
+- **String offsets and slicing** (High): Rust slices strings at UTF-8 byte offsets that fall on character boundaries. Convert offsets from the source's indexing units as needed and test with non-ASCII text.
+- **Regex features the `regex` crate lacks** (High): Lookaround, backreferences and the `y` flag are not in the `regex` crate. Use `fancy-regex` for those patterns, or rewrite them, and test them on non-ASCII text: `\w`, `\b` and case-insensitive matching differ between engines even where a pattern compiles. JS `/i` without `u` never matches a non-ASCII letter to an ASCII one, Rust `(?i)` does (`ſ` matches `s`, the Kelvin sign `K` matches `k`): write `(?i-u)` or compare with `eq_ignore_ascii_case`.
+- **Regexes built at runtime** (High): Patterns come from data or config, in the original language's regex syntax. Rust regex syntax differs, so user-visible behavior can change. Pin it with tests on real patterns.
+- **Dynamic code (eval, code built at runtime, computed import)** (High): eval, code built and run at runtime, and computed imports have no Rust equivalent. Keep this part in the original language or replace it with an explicit registry.
+- **Dynamic typing** (Medium): Values whose shape is checked at runtime need an explicit Rust enum or `serde_json::Value`.
+- **Exceptions** (Low): Represent source exceptions with `Result`. Preserve the original exception type and message when errors cross the bridge.
+- **Async and promises** (Medium): Promises become futures. Bridge with napi-rs `async fn` or `wasm-bindgen-futures`, or keep the async shell in JS and port the sync core.
+- **Generators** (Medium): Lazy generators become iterators, or return a collected Vec across the bridge.
+- **Class inheritance** (Medium): Class hierarchies become traits plus composition; `instanceof` checks become enums.
+- **Reflection and prototypes** (Medium): Proxy, Reflect, Symbol and prototype tricks need a redesign, not a translation.
+- **Number semantics** (Low): Python ints have no width: `&`, `|`, `^` and `>>` work on any size and read a negative number as two's complement with endless sign bits (`(1 << 70) | 1` is exact). A Rust integer has a fixed width: pick `i64`, `i128` or a bignum crate deliberately, and test negative values and values past 64 bits.
+- **Integer width and overflow** (Medium): Python ints never overflow; C, Go and Java ints wrap or are undefined on overflow. Pick i64, i128 or a bignum crate deliberately, and use wrapping_* where the source wraps.
+- **Division and modulo** (Medium): Python integer `//` and `%` floor toward negative infinity and the remainder takes the sign of the divisor. Rust `/` and `%` truncate. `div_euclid` and `rem_euclid` equal the floor forms only for a positive divisor (`7.div_euclid(-2)` is -3, Python's `7 // -2` is -4): write `q = a / b; if a % b != 0 && (a < 0) != (b < 0) { q - 1 }` and `r = a % b; if r != 0 && (r < 0) != (b < 0) { r + b }`, and record negative divisors. Floats floor too, but the formulas are for ints: `1.0 // 0.1` is 9.0 where `(1.0 / 0.1).floor()` is 10. A zero divisor raises ZeroDivisionError for ints and floats, where Rust panics for ints and gives an infinity or NaN for floats. Ints never overflow in Python, but `i64::MIN / -1` and `i64::MIN % -1` panic in Rust: use `checked_div` for the first and `wrapping_rem` for the second, whose answer is 0.
+- **Hash iteration order** (High): Set and map iteration order comes from the source language's hash function. A port cannot reproduce it: sort before output, or make the order part of the contract.
+- **Concurrency** (Medium): Threads, goroutines and locks need a design in Rust (channels, Send/Sync), not a line-by-line translation; keep concurrency in the caller where possible.
+- **Runtime changes to code** (High): Code that rewrites classes or modules at runtime has no Rust equivalent: keep it in the source language and port the stable parts.
+- **numpy array parameters** (High): `record` passes JSON values, never numpy arrays, so a function that takes `np.ndarray` gets no valid cases on the unit path. Record the app instead (`app record`, `app replay`), or port the function together with a caller that takes and returns plain lists.
+- **Clock and random numbers** (Low): Results that depend on the time or on random numbers differ on every run, so a plain recording cannot pin them down. Record with `record --pin-clock` (TS/JS with the napi bridge, Python): `Date.now()`, `new Date()` and `Math.random` (`time.time`, `datetime.now` and `random`) then return fixed values during record, diff and gate, and the port reads the same ones from `src/port/pinned.rs` (`now_ms()`, `random()`, a documented mulberry32). Or pass the time and the seed in as parameters.
+- **State outside the arguments (globals, environment)** (Medium): A function that reads or changes a module, package or global variable, or reads the environment, does not depend on its arguments alone: a port owns a second copy of the variable (other code of the source module no longer sees its changes) and a recording holds this machine's value. `bridge` keeps such an export in the source language; port it together with the state, or pass the state in as a parameter.
