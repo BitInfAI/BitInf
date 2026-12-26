@@ -4108,13 +4108,13 @@ impl GatedResidual {
         if residuals.is_empty() {
             return Ok(Vec::new());
         }
-        match self.try_read_batch(residuals) {
-            Some(reads) => Ok(reads),
-            None => residuals
-                .iter()
-                .map(|residual| self.read(residual))
-                .collect(),
-        }
+        // HC projections are small (rank matrices) and the batch experiment
+        // showed the Linear-view materialization cost more memory (+2.7 GB)
+        // and time than it saved; run the original per-token read path.
+        residuals
+            .iter()
+            .map(|residual| self.read(residual))
+            .collect()
     }
 
     /// The multi-token projection path of [`Self::read_batch`]. Returns `None`
