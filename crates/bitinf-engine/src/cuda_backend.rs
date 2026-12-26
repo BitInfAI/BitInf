@@ -525,6 +525,7 @@ struct CudaLaunchFns {
         *mut f32,
         c_int,
         c_int,
+        c_int,
         *mut c_char,
         usize,
     ) -> c_int,
@@ -1271,17 +1272,21 @@ impl CudaDynamicRuntime {
         handle_a: u64,
         handle_b: u64,
         vector: &[f32],
-        rows: usize,
+        rows_a: usize,
+        rows_b: usize,
         cols: usize,
     ) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
-        let rows_i = c_int::try_from(rows).map_err(|_| {
-            CudaError::shape("gemv_f32_dual_device", "rows exceeds i32".to_string())
+        let rows_a_i = c_int::try_from(rows_a).map_err(|_| {
+            CudaError::shape("gemv_f32_dual_device", "rows_a exceeds i32".to_string())
+        })?;
+        let rows_b_i = c_int::try_from(rows_b).map_err(|_| {
+            CudaError::shape("gemv_f32_dual_device", "rows_b exceeds i32".to_string())
         })?;
         let cols_i = c_int::try_from(cols).map_err(|_| {
             CudaError::shape("gemv_f32_dual_device", "cols exceeds i32".to_string())
         })?;
-        let mut out_a = vec![0.0f32; rows];
-        let mut out_b = vec![0.0f32; rows];
+        let mut out_a = vec![0.0f32; rows_a];
+        let mut out_b = vec![0.0f32; rows_b];
         let mut error_buffer = [0 as c_char; 512];
         let code = unsafe {
             (self.fns.gemv_f32_dual_device)(
@@ -1290,7 +1295,8 @@ impl CudaDynamicRuntime {
                 vector.as_ptr(),
                 out_a.as_mut_ptr(),
                 out_b.as_mut_ptr(),
-                rows_i,
+                rows_a_i,
+                rows_b_i,
                 cols_i,
                 error_buffer.as_mut_ptr(),
                 error_buffer.len(),
@@ -1419,7 +1425,8 @@ impl CudaDynamicRuntime {
         _handle_a: u64,
         _handle_b: u64,
         _vector: &[f32],
-        _rows: usize,
+        _rows_a: usize,
+        _rows_b: usize,
         _cols: usize,
     ) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
         Err(Self::unavailable("gemv_f32_dual_device"))
@@ -1869,21 +1876,22 @@ impl CudaBackend {
         }
     }
 
-    /// Update GDN recurrent state and produce head outputs on the CUDA device.
-    #[allow(clippy::too_many_arguments)]
+    /// Run two F32 GEMVs sharing one input vector in one launch/sync; the
+    /// row counts of the two matrices may differ.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_f32_dual_device(
         &self,
         handle_a: u64,
         handle_b: u64,
         vector: &[f32],
-        rows: usize,
+        rows_a: usize,
+        rows_b: usize,
         cols: usize,
     ) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
         match self.device.as_ref() {
             Some(device) => device
                 .runtime
-                .gemv_f32_dual_device(handle_a, handle_b, vector, rows, cols),
+                .gemv_f32_dual_device(handle_a, handle_b, vector, rows_a, rows_b, cols),
             None => Err(CudaError::Unavailable {
                 detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
             }),

@@ -3061,8 +3061,27 @@ impl GdnMixer {
         };
         let projection_input = rotated_input.as_deref().unwrap_or(input);
         let qkv_start = std::time::Instant::now();
-        let qkv_projected = self.qkv.forward(projection_input)?;
-        let qkv_ms = qkv_start.elapsed().as_secs_f64() * 1000.0;
+        let mut z_paired: Option<Vec<f32>> = None;
+        let qkv_projected = if let Some((qkv_out, z_out)) =
+            self.qkv.gpu_forward_dense_pair(&self.z, projection_input)
+        {
+            z_paired = Some(z_out);
+            qkv_out
+        } else {
+            self.qkv.forward(projection_input)?
+        };
+        let qkv_elapsed_ms = qkv_start.elapsed().as_secs_f64() * 1000.0;
+        let qkv_z_ms = if z_paired.is_some() {
+            qkv_elapsed_ms
+        } else {
+            0.0
+        };
+        let qkv_ms = if z_paired.is_some() {
+            0.0
+        } else {
+            qkv_elapsed_ms
+        };
+        let conv_start = std::time::Instant::now();
         let mut mixed = vec![0.0f32; conv_channels];
         for channel in 0..conv_channels {
             let mut acc = 0.0f32;
@@ -3099,13 +3118,16 @@ impl GdnMixer {
                 }
             }
         }
-        let conv_ms = gdn_start.elapsed().as_secs_f64() * 1000.0 - qkv_ms;
+        let conv_ms = conv_start.elapsed().as_secs_f64() * 1000.0;
         let (q_values, rest) = mixed.split_at(qk_dim);
         let (k_values, v_values) = rest.split_at(qk_dim);
         debug_assert_eq!(v_values.len(), value_dim);
 
         let z_start = std::time::Instant::now();
-        let z = self.z.forward(projection_input)?;
+        let z = match z_paired {
+            Some(z_out) => z_out,
+            None => self.z.forward(projection_input)?,
+        };
         let z_ms = z_start.elapsed().as_secs_f64() * 1000.0;
         let alpha_start = std::time::Instant::now();
         let alpha = self.alpha.forward(projection_input)?;
@@ -3323,19 +3345,36 @@ impl GdnMixer {
         let output = self.out_proj.forward(&normalized)?;
         let out_ms = out_start.elapsed().as_secs_f64() * 1000.0;
         if profile_gdn {
-            eprintln!(
-                "bitinf: gdn qkv={:.3}ms z={:.3}ms alpha={:.3}ms beta={:.3}ms conv={:.3}ms gates={:.3}ms recurrence={:.3}ms norm={:.3}ms out={:.3}ms total={:.3}ms",
-                qkv_ms,
-                z_ms,
-                alpha_ms,
-                beta_ms,
-                conv_ms,
-                gates_ms,
-                recurrence_ms,
-                norm_ms,
-                out_ms,
-                gdn_start.elapsed().as_secs_f64() * 1000.0
-            );
+            if qkv_z_ms > 0.0 {
+                eprintln!(
+                    "bitinf: gdn qkv={:.3}ms z={:.3}ms qkv_z={:.3}ms alpha={:.3}ms beta={:.3}ms conv={:.3}ms gates={:.3}ms recurrence={:.3}ms norm={:.3}ms out={:.3}ms total={:.3}ms",
+                    qkv_ms,
+                    z_ms,
+                    qkv_z_ms,
+                    alpha_ms,
+                    beta_ms,
+                    conv_ms,
+                    gates_ms,
+                    recurrence_ms,
+                    norm_ms,
+                    out_ms,
+                    gdn_start.elapsed().as_secs_f64() * 1000.0
+                );
+            } else {
+                eprintln!(
+                    "bitinf: gdn qkv={:.3}ms z={:.3}ms alpha={:.3}ms beta={:.3}ms conv={:.3}ms gates={:.3}ms recurrence={:.3}ms norm={:.3}ms out={:.3}ms total={:.3}ms",
+                    qkv_ms,
+                    z_ms,
+                    alpha_ms,
+                    beta_ms,
+                    conv_ms,
+                    gates_ms,
+                    recurrence_ms,
+                    norm_ms,
+                    out_ms,
+                    gdn_start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
         }
         Ok(output)
     }

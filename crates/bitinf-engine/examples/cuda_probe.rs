@@ -88,7 +88,7 @@ fn main() {
             backend.upload_raw(bytes_b),
         ) {
             (Ok(handle_a), Ok(handle_b)) => {
-                match backend.gemv_f32_dual_device(handle_a, handle_b, &vector, 3, 2) {
+                match backend.gemv_f32_dual_device(handle_a, handle_b, &vector, 3, 3, 2) {
                     Ok((a, b)) => println!("gemv f32 dual device: a={a:?} b={b:?}"),
                     Err(error) => println!("gemv f32 dual device error: {error}"),
                 }
@@ -96,6 +96,24 @@ fn main() {
                 let _ = backend.free_raw(handle_b);
             }
             _ => println!("gemv f32 dual upload error"),
+        }
+        let matrix_c = [2.0f32, 5.0];
+        let bytes_c = unsafe {
+            std::slice::from_raw_parts(matrix_c.as_ptr().cast::<u8>(), matrix_c.len() * 4)
+        };
+        match (
+            backend.upload_raw(matrix_bytes),
+            backend.upload_raw(bytes_c),
+        ) {
+            (Ok(handle_a), Ok(handle_c)) => {
+                match backend.gemv_f32_dual_device(handle_a, handle_c, &vector, 3, 1, 2) {
+                    Ok((a, c)) => println!("gemv f32 dual mismatched rows: a={a:?} b={c:?}"),
+                    Err(error) => println!("gemv f32 dual mismatched rows error: {error}"),
+                }
+                let _ = backend.free_raw(handle_a);
+                let _ = backend.free_raw(handle_c);
+            }
+            _ => println!("gemv f32 dual mismatched rows upload error"),
         }
         let mut state = vec![0.0f32; 2 * 2 * 2];
         let q = [1.0f32, 0.0];

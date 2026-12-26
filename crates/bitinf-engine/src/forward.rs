@@ -3079,11 +3079,11 @@ impl Linear {
         let mut gpu = backend.lock().ok()?;
         let (handle_a, rows_a, cols_a) = self.gpu_handle_ready(&mut gpu)?;
         let (handle_b, rows_b, cols_b) = other.gpu_handle_ready(&mut gpu)?;
-        if rows_a != rows_b || cols_a != cols_b || cols_a != input.len() {
+        if cols_a != cols_b || cols_a != input.len() {
             return None;
         }
         let (mut out_a, mut out_b) = gpu
-            .gemv_f32_dual_device(handle_a, handle_b, input, rows_a, cols_a)
+            .gemv_f32_dual_device(handle_a, handle_b, input, rows_a, rows_b, cols_a)
             .ok()?;
         if let Some(bias) = self.bias.as_deref() {
             for (slot, &bias) in out_a.iter_mut().zip(bias) {

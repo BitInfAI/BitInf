@@ -1253,12 +1253,12 @@ extern "C" int bi_cuda_gemv_f32_device(unsigned long long matrix, const float *v
 extern "C" int bi_cuda_gemv_f32_dual_device(
     unsigned long long matrix_a, unsigned long long matrix_b,
     const float *vector, float *out_a, float *out_b,
-    int rows, int cols, char *errbuf, size_t errlen) {
+    int rows_a, int rows_b, int cols, char *errbuf, size_t errlen) {
     if (bi_cuda_state.gemv_dual == nullptr) {
         return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA gemv_f32_dual is not loaded");
     }
     if (matrix_a == 0 || matrix_b == 0 || vector == nullptr || out_a == nullptr ||
-        out_b == nullptr || rows <= 0 || cols <= 0) {
+        out_b == nullptr || rows_a <= 0 || rows_b <= 0 || cols <= 0) {
         return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_gemv_f32_dual_device: invalid arguments");
     }
     {
@@ -1266,8 +1266,9 @@ extern "C" int bi_cuda_gemv_f32_dual_device(
         if (context_status != BI_LAUNCH_OK) return context_status;
     }
     const size_t vector_bytes = (size_t)cols * sizeof(float);
-    const size_t one_out_bytes = (size_t)rows * sizeof(float);
-    const size_t both_out_bytes = 2 * one_out_bytes;
+    const size_t a_out_bytes = (size_t)rows_a * sizeof(float);
+    const size_t b_out_bytes = (size_t)rows_b * sizeof(float);
+    const size_t both_out_bytes = a_out_bytes + b_out_bytes;
     int status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_in, &bi_cuda_state.scratch_in_bytes, vector_bytes, "scratch dual f32 vector", errbuf, errlen);
     if (status != BI_LAUNCH_OK) return status;
     status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_out, &bi_cuda_state.scratch_out_bytes, both_out_bytes, "scratch dual f32 out", errbuf, errlen);
@@ -1278,15 +1279,15 @@ extern "C" int bi_cuda_gemv_f32_dual_device(
     if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(dual f32 vector)", copy_result);
     CUdeviceptr d_a = (CUdeviceptr)matrix_a;
     CUdeviceptr d_b = (CUdeviceptr)matrix_b;
-    void *params[] = {&d_a, &d_b, &d_vector, &d_out, &rows, &rows, &cols};
-    CUresult result = cuLaunchKernel(bi_cuda_state.gemv_dual, (unsigned int)(rows * 2), 1, 1,
+    void *params[] = {&d_a, &d_b, &d_vector, &d_out, &rows_a, &rows_b, &cols};
+    CUresult result = cuLaunchKernel(bi_cuda_state.gemv_dual, (unsigned int)((long long)rows_a + (long long)rows_b), 1, 1,
                                      256, 1, 1, 256 * sizeof(float), nullptr, params, nullptr);
     if (result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(dual gemv)", result);
     CUresult sync_result = cuCtxSynchronize();
     if (sync_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(dual gemv)", sync_result);
-    copy_result = cuMemcpyDtoH(out_a, d_out, one_out_bytes);
+    copy_result = cuMemcpyDtoH(out_a, d_out, a_out_bytes);
     if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(dual out a)", copy_result);
-    copy_result = cuMemcpyDtoH(out_b, d_out + one_out_bytes, one_out_bytes);
+    copy_result = cuMemcpyDtoH(out_b, d_out + a_out_bytes, b_out_bytes);
     if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(dual out b)", copy_result);
     return BI_LAUNCH_OK;
 }
