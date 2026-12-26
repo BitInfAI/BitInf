@@ -106,6 +106,8 @@ pub const CUDA_KERNEL_NAMES: &[&str] = &[
     "bi_hc_read_norm",
     "bi_hc_read_down",
     "bi_hc_read_up",
+    "bi_moe_shared_act",
+    "bi_moe_combine",
 ];
 
 /// C ABI symbols exported by the compiled CUDA launcher library and resolved
@@ -137,7 +139,41 @@ pub const CUDA_LAUNCHER_SYMBOLS: &[&str] = &[
     "bi_cuda_device_download",
     "bi_cuda_device_upload",
     "bi_cuda_hc_read_f32",
+    "bi_cuda_moe_route_device",
+    "bi_cuda_moe_step_device",
 ];
+
+/// Maximum number of routed experts one device-chain MoE step can combine.
+/// Mirrors `BI_MOE_MAX_TOP_K` in `cuda/kernels.cu` (the kernel parameter
+/// buffer carries one f32 weight per selected expert).
+pub const MOE_DEVICE_MAX_TOP_K: usize = 64;
+
+/// Quantized expert matrix geometry for the device-chain MoE step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeExpertGeometry {
+    /// GGML type id of the matrix blocks.
+    pub dtype: i32,
+    /// Bytes per quantized block.
+    pub block_bytes: usize,
+    /// Elements per quantized block.
+    pub block_elements: usize,
+}
+
+/// Device buffers used by the chained routed/shared MoE step. All of them are
+/// fully overwritten by the step before they are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeStepBuffers {
+    /// `[top_k, intermediate]` f32 routed gate/up activations.
+    pub intermediate_handle: u64,
+    /// `[top_k, hidden]` f32 routed expert outputs in rank order.
+    pub expert_out_handle: u64,
+    /// `[intermediate]` f32 shared-expert activation.
+    pub shared_act_handle: u64,
+    /// `[hidden]` f32 shared-expert down output.
+    pub shared_out_handle: u64,
+    /// `[hidden]` f32 combined MoE output.
+    pub combined_handle: u64,
+}
 
 /// Typed failure of CUDA probing, validation, or device execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +467,39 @@ impl Drop for DynamicLibrary {
 }
 
 #[cfg(any(unix, windows))]
+type MoeStepDeviceFn = unsafe extern "C" fn(
+    u64,
+    u64,
+    *const u64,
+    *const u64,
+    *const u64,
+    c_int,
+    *const f32,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    u64,
+    c_int,
+    f32,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    *mut f32,
+    *mut c_char,
+    usize,
+) -> c_int;
+
+#[cfg(any(unix, windows))]
 #[derive(Clone, Copy)]
 struct CudaLaunchFns {
     load_module: unsafe extern "C" fn(*const c_void, *mut c_char, usize) -> c_int,
@@ -651,6 +720,21 @@ struct CudaLaunchFns {
         *mut c_char,
         usize,
     ) -> c_int,
+    moe_route_device: unsafe extern "C" fn(
+        *const f32,
+        u64,
+        u64,
+        c_int,
+        u64,
+        u64,
+        c_int,
+        u64,
+        *mut f32,
+        c_int,
+        *mut c_char,
+        usize,
+    ) -> c_int,
+    moe_step_device: MoeStepDeviceFn,
     softmax_f32: unsafe extern "C" fn(*const f32, *mut f32, c_int, *mut c_char, usize) -> c_int,
     attention_f32: unsafe extern "C" fn(
         *const f32,
@@ -868,6 +952,8 @@ impl CudaDynamicRuntime {
                 device_download: library.symbol("bi_cuda_device_download")?,
                 device_upload: library.symbol("bi_cuda_device_upload")?,
                 hc_read_f32: library.symbol("bi_cuda_hc_read_f32")?,
+                moe_route_device: library.symbol("bi_cuda_moe_route_device")?,
+                moe_step_device: library.symbol("bi_cuda_moe_step_device")?,
             }
         })
     }
@@ -1983,6 +2069,243 @@ impl CudaDynamicRuntime {
         Ok(())
     }
 
+    /// Single-token MoE device chain, step 1: copy `input` into `input_handle`
+    /// and run the quad GEMV for `[router logits | shared gate | shared up]`
+    /// into `out_handle`; only the router rows come back to `logits_out` after
+    /// one synchronize.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_device(
+        &self,
+        input: &[f32],
+        input_handle: u64,
+        router_handle: u64,
+        router_rows: usize,
+        shared_gate_handle: u64,
+        shared_up_handle: u64,
+        shared_rows: usize,
+        out_handle: u64,
+        logits_out: &mut [f32],
+        hidden: usize,
+    ) -> Result<(), CudaError> {
+        const OP: &str = "moe_route_device";
+        if input_handle == 0
+            || router_handle == 0
+            || shared_gate_handle == 0
+            || shared_up_handle == 0
+            || out_handle == 0
+        {
+            return Err(CudaError::shape(
+                OP,
+                "device handles must be nonzero".to_string(),
+            ));
+        }
+        if hidden == 0 || router_rows == 0 || shared_rows == 0 {
+            return Err(CudaError::shape(
+                OP,
+                "hidden, router_rows, and shared_rows must be nonzero".to_string(),
+            ));
+        }
+        if input.len() != hidden {
+            return Err(CudaError::shape(
+                OP,
+                format!("input has {} values, expected {hidden}", input.len()),
+            ));
+        }
+        if logits_out.len() != router_rows {
+            return Err(CudaError::shape(
+                OP,
+                format!(
+                    "logits output has {} values, expected {router_rows}",
+                    logits_out.len()
+                ),
+            ));
+        }
+        let router_rows_i = c_int::try_from(router_rows)
+            .map_err(|_| CudaError::shape(OP, format!("router_rows {router_rows} exceeds i32")))?;
+        let shared_rows_i = c_int::try_from(shared_rows)
+            .map_err(|_| CudaError::shape(OP, format!("shared_rows {shared_rows} exceeds i32")))?;
+        let hidden_i = c_int::try_from(hidden)
+            .map_err(|_| CudaError::shape(OP, format!("hidden {hidden} exceeds i32")))?;
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.moe_route_device)(
+                input.as_ptr(),
+                input_handle,
+                router_handle,
+                router_rows_i,
+                shared_gate_handle,
+                shared_up_handle,
+                shared_rows_i,
+                out_handle,
+                logits_out.as_mut_ptr(),
+                hidden_i,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(OP, code, &error_buffer));
+        }
+        Ok(())
+    }
+
+    /// Single-token MoE device chain, step 2: shared activation + down, routed
+    /// expert gate/up + down from the device input, and the rank-ordered
+    /// weighted combine with the optionally scalar-gated shared output. One
+    /// synchronize and one D2H of the combined vector.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_step_device(
+        &self,
+        input_handle: u64,
+        proj_handle: u64,
+        gate_handles: &[u64],
+        up_handles: &[u64],
+        down_handles: &[u64],
+        weights: &[f32],
+        hidden: usize,
+        intermediate: usize,
+        router_rows: usize,
+        gu: MoeExpertGeometry,
+        down: MoeExpertGeometry,
+        shared_down_handle: u64,
+        shared_scale: Option<f32>,
+        buffers: MoeStepBuffers,
+        out: &mut [f32],
+    ) -> Result<(), CudaError> {
+        const OP: &str = "moe_step_device";
+        let top_k = gate_handles.len();
+        if top_k == 0 || top_k > MOE_DEVICE_MAX_TOP_K {
+            return Err(CudaError::shape(
+                OP,
+                format!("top_k {top_k} must be in 1..={MOE_DEVICE_MAX_TOP_K}"),
+            ));
+        }
+        if up_handles.len() != top_k || down_handles.len() != top_k || weights.len() != top_k {
+            return Err(CudaError::shape(
+                OP,
+                format!(
+                    "handle/weight lengths gate={top_k} up={} down={} weights={} must match",
+                    up_handles.len(),
+                    down_handles.len(),
+                    weights.len()
+                ),
+            ));
+        }
+        if hidden == 0 || intermediate == 0 || router_rows == 0 {
+            return Err(CudaError::shape(
+                OP,
+                "hidden, intermediate, and router_rows must be nonzero".to_string(),
+            ));
+        }
+        if out.len() != hidden {
+            return Err(CudaError::shape(
+                OP,
+                format!("output has {} values, expected {hidden}", out.len()),
+            ));
+        }
+        if input_handle == 0
+            || proj_handle == 0
+            || shared_down_handle == 0
+            || buffers.intermediate_handle == 0
+            || buffers.expert_out_handle == 0
+            || buffers.shared_act_handle == 0
+            || buffers.shared_out_handle == 0
+            || buffers.combined_handle == 0
+        {
+            return Err(CudaError::shape(
+                OP,
+                "device handles must be nonzero".to_string(),
+            ));
+        }
+        for (name, geometry, width) in [("gate/up", gu, hidden), ("down", down, intermediate)] {
+            if geometry.block_bytes == 0 || geometry.block_elements == 0 {
+                return Err(CudaError::shape(
+                    OP,
+                    format!("{name} block bytes/elements must be nonzero"),
+                ));
+            }
+            if !width.is_multiple_of(geometry.block_elements) {
+                return Err(CudaError::shape(
+                    OP,
+                    format!(
+                        "{name} block elements {} do not divide width {width}",
+                        geometry.block_elements
+                    ),
+                ));
+            }
+        }
+        if !matches!(gu.dtype, 18 | 20 | 21 | 22 | 23 | 42)
+            || !matches!(down.dtype, 18 | 20 | 21 | 22 | 23 | 42)
+        {
+            return Err(CudaError::invalid(
+                OP,
+                "unsupported quantized expert dtype".to_string(),
+            ));
+        }
+        if let Some(scale) = shared_scale {
+            if !scale.is_finite() {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("shared_scale must be finite, got {scale}"),
+                ));
+            }
+        }
+        let to_i32 = |name: &str, value: usize| -> Result<c_int, CudaError> {
+            c_int::try_from(value)
+                .map_err(|_| CudaError::shape(OP, format!("{name} {value} exceeds i32")))
+        };
+        let hidden_i = to_i32("hidden", hidden)?;
+        let intermediate_i = to_i32("intermediate", intermediate)?;
+        let router_rows_i = to_i32("router_rows", router_rows)?;
+        let n_experts_i = to_i32("top_k", top_k)?;
+        let gu_blocks_i = to_i32("gu_blocks_per_row", hidden / gu.block_elements)?;
+        let gu_block_bytes_i = to_i32("gu_block_bytes", gu.block_bytes)?;
+        let gu_block_elements_i = to_i32("gu_block_elements", gu.block_elements)?;
+        let down_blocks_i = to_i32("down_blocks_per_row", intermediate / down.block_elements)?;
+        let down_block_bytes_i = to_i32("down_block_bytes", down.block_bytes)?;
+        let down_block_elements_i = to_i32("down_block_elements", down.block_elements)?;
+        let has_shared_scale = c_int::from(shared_scale.is_some());
+        let shared_scale = shared_scale.unwrap_or(0.0);
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.moe_step_device)(
+                input_handle,
+                proj_handle,
+                gate_handles.as_ptr(),
+                up_handles.as_ptr(),
+                down_handles.as_ptr(),
+                n_experts_i,
+                weights.as_ptr(),
+                hidden_i,
+                intermediate_i,
+                router_rows_i,
+                gu_blocks_i,
+                gu_block_bytes_i,
+                gu.dtype,
+                gu_block_elements_i,
+                down_blocks_i,
+                down_block_bytes_i,
+                down.dtype,
+                down_block_elements_i,
+                shared_down_handle,
+                has_shared_scale,
+                shared_scale,
+                buffers.intermediate_handle,
+                buffers.expert_out_handle,
+                buffers.shared_act_handle,
+                buffers.shared_out_handle,
+                buffers.combined_handle,
+                out.as_mut_ptr(),
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(OP, code, &error_buffer));
+        }
+        Ok(())
+    }
+
     fn rms_norm_f32(&self, input: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, CudaError> {
         let n = c_int::try_from(input.len()).map_err(|_| {
             CudaError::shape("rms_norm_f32", format!("n {} exceeds i32", input.len()))
@@ -2192,6 +2515,45 @@ impl CudaDynamicRuntime {
         _bf16_activations: bool,
     ) -> Result<(), CudaError> {
         Err(Self::unavailable("hc_read_f32"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_device(
+        &self,
+        _input: &[f32],
+        _input_handle: u64,
+        _router_handle: u64,
+        _router_rows: usize,
+        _shared_gate_handle: u64,
+        _shared_up_handle: u64,
+        _shared_rows: usize,
+        _out_handle: u64,
+        _logits_out: &mut [f32],
+        _hidden: usize,
+    ) -> Result<(), CudaError> {
+        Err(Self::unavailable("moe_route_device"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_step_device(
+        &self,
+        _input_handle: u64,
+        _proj_handle: u64,
+        _gate_handles: &[u64],
+        _up_handles: &[u64],
+        _down_handles: &[u64],
+        _weights: &[f32],
+        _hidden: usize,
+        _intermediate: usize,
+        _router_rows: usize,
+        _gu: MoeExpertGeometry,
+        _down: MoeExpertGeometry,
+        _shared_down_handle: u64,
+        _shared_scale: Option<f32>,
+        _buffers: MoeStepBuffers,
+        _out: &mut [f32],
+    ) -> Result<(), CudaError> {
+        Err(Self::unavailable("moe_step_device"))
     }
 
     fn rms_norm_f32(
@@ -2874,6 +3236,87 @@ impl CudaBackend {
                 low_rank,
                 rms_eps,
                 bf16_activations,
+            ),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Single-token MoE device chain, step 1 (route + shared gate/up): upload
+    /// the input into `input_handle`, run the quad GEMV into `out_handle`, and
+    /// copy only the router rows back after one synchronize.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_device(
+        &self,
+        input: &[f32],
+        input_handle: u64,
+        router_handle: u64,
+        router_rows: usize,
+        shared_gate_handle: u64,
+        shared_up_handle: u64,
+        shared_rows: usize,
+        out_handle: u64,
+        logits_out: &mut [f32],
+        hidden: usize,
+    ) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.moe_route_device(
+                input,
+                input_handle,
+                router_handle,
+                router_rows,
+                shared_gate_handle,
+                shared_up_handle,
+                shared_rows,
+                out_handle,
+                logits_out,
+                hidden,
+            ),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Single-token MoE device chain, step 2 (routed experts + shared act/down
+    /// + combine): one synchronize and one D2H of the combined output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_step_device(
+        &self,
+        input_handle: u64,
+        proj_handle: u64,
+        gate_handles: &[u64],
+        up_handles: &[u64],
+        down_handles: &[u64],
+        weights: &[f32],
+        hidden: usize,
+        intermediate: usize,
+        router_rows: usize,
+        gu: MoeExpertGeometry,
+        down: MoeExpertGeometry,
+        shared_down_handle: u64,
+        shared_scale: Option<f32>,
+        buffers: MoeStepBuffers,
+        out: &mut [f32],
+    ) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.moe_step_device(
+                input_handle,
+                proj_handle,
+                gate_handles,
+                up_handles,
+                down_handles,
+                weights,
+                hidden,
+                intermediate,
+                router_rows,
+                gu,
+                down,
+                shared_down_handle,
+                shared_scale,
+                buffers,
+                out,
             ),
             None => Err(CudaError::Unavailable {
                 detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
@@ -3811,7 +4254,7 @@ mod tests {
                 "missing kernel {name}"
             );
         }
-        assert_eq!(CUDA_KERNEL_NAMES.len(), 20);
+        assert_eq!(CUDA_KERNEL_NAMES.len(), 22);
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_dual"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_quad"));
@@ -3833,6 +4276,10 @@ mod tests {
         assert!(CUDA_KERNEL_SOURCE.contains("bi_hc_read_norm"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_hc_read_down"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_hc_read_up"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_moe_shared_act"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_moe_combine"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_route_device"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_step_device"));
         for symbol in CUDA_LAUNCHER_SYMBOLS {
             assert!(
                 CUDA_KERNEL_SOURCE.contains(symbol),
@@ -4840,6 +5287,213 @@ mod tests {
         }
         for handle in weights.drain(..) {
             let _ = backend.free_raw(handle);
+        }
+    }
+
+    fn moe_chain_matvec(weights: &[f32], rows: usize, cols: usize, input: &[f32]) -> Vec<f32> {
+        (0..rows)
+            .map(|row| {
+                let mut acc = 0.0f32;
+                for col in 0..cols {
+                    acc += weights[row * cols + col] * input[col];
+                }
+                acc
+            })
+            .collect()
+    }
+
+    /// Device parity for the single-token MoE device-chain primitives:
+    /// `moe_route_device` (quad GEMV into the device projection buffer, only
+    /// router logits copied back) -> host top-k/weights -> `moe_step_device`
+    /// (routed gate/up + down from the device input, shared activation + down,
+    /// rank-ordered combine). The routed half of the reference is the existing
+    /// per-expert fused batch kernel, and the shared half is the host scalar
+    /// reference. Skipped when no CUDA device/launcher/module is available.
+    #[test]
+    fn moe_device_chain_matches_host_reference_when_cuda_available() {
+        let backend = CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping CUDA MoE device-chain parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        const HIDDEN: usize = 128;
+        const INTERMEDIATE: usize = 64;
+        const ROUTER_ROWS: usize = 8;
+        const TOP_K: usize = 3;
+        let router = gdn_chain_lcg(ROUTER_ROWS * HIDDEN, 0x101, 0.25);
+        let shared_gate = gdn_chain_lcg(INTERMEDIATE * HIDDEN, 0x202, 0.25);
+        let shared_up = gdn_chain_lcg(INTERMEDIATE * HIDDEN, 0x303, 0.25);
+        let shared_down = gdn_chain_lcg(HIDDEN * INTERMEDIATE, 0x404, 0.25);
+        let scalar_gate = gdn_chain_lcg(HIDDEN, 0x505, 0.25);
+        let input = gdn_chain_lcg(HIDDEN, 0x707, 1.0);
+        let dtype = DType::Q2_0;
+        let block_bytes = dtype.block_bytes();
+        let block_elements = dtype.block_elements();
+        let geometry = MoeExpertGeometry {
+            dtype: dtype.ggml_type_id() as i32,
+            block_bytes,
+            block_elements,
+        };
+        let mut per_expert = Vec::with_capacity(ROUTER_ROWS);
+        for expert in 0..ROUTER_ROWS {
+            let gate =
+                synthetic_quant_raw(dtype, INTERMEDIATE, HIDDEN, 0x600 + expert as u64 * 10 + 1);
+            let up =
+                synthetic_quant_raw(dtype, INTERMEDIATE, HIDDEN, 0x600 + expert as u64 * 10 + 2);
+            let down =
+                synthetic_quant_raw(dtype, HIDDEN, INTERMEDIATE, 0x600 + expert as u64 * 10 + 3);
+            let gate_h = backend.upload_raw(&gate).expect("upload gate expert");
+            let up_h = backend.upload_raw(&up).expect("upload up expert");
+            let down_h = backend.upload_raw(&down).expect("upload down expert");
+            per_expert.push((gate_h, up_h, down_h));
+        }
+        let router_h = gdn_chain_upload(&backend, &router);
+        let shared_gate_h = gdn_chain_upload(&backend, &shared_gate);
+        let shared_up_h = gdn_chain_upload(&backend, &shared_up);
+        let shared_down_h = gdn_chain_upload(&backend, &shared_down);
+        let input_h = gdn_chain_upload(&backend, &vec![0.0f32; HIDDEN]);
+        let proj_h = gdn_chain_upload(&backend, &vec![0.0f32; ROUTER_ROWS + 2 * INTERMEDIATE]);
+        let intermediate_h = gdn_chain_upload(&backend, &vec![0.0f32; TOP_K * INTERMEDIATE]);
+        let expert_out_h = gdn_chain_upload(&backend, &vec![0.0f32; TOP_K * HIDDEN]);
+        let shared_act_h = gdn_chain_upload(&backend, &vec![0.0f32; INTERMEDIATE]);
+        let shared_out_h = gdn_chain_upload(&backend, &vec![0.0f32; HIDDEN]);
+        let combined_h = gdn_chain_upload(&backend, &vec![0.0f32; HIDDEN]);
+        let buffers = MoeStepBuffers {
+            intermediate_handle: intermediate_h,
+            expert_out_handle: expert_out_h,
+            shared_act_handle: shared_act_h,
+            shared_out_handle: shared_out_h,
+            combined_handle: combined_h,
+        };
+
+        let mut logits = vec![0.0f32; ROUTER_ROWS];
+        backend
+            .moe_route_device(
+                &input,
+                input_h,
+                router_h,
+                ROUTER_ROWS,
+                shared_gate_h,
+                shared_up_h,
+                INTERMEDIATE,
+                proj_h,
+                &mut logits,
+                HIDDEN,
+            )
+            .expect("device MoE route step");
+        let expected_logits = moe_chain_matvec(&router, ROUTER_ROWS, HIDDEN, &input);
+        assert_f32_close(&logits, &expected_logits, 1e-3, "MoE route logits");
+
+        // Host top-k / softmax mirroring `route_weights` (normalized, scale 1).
+        let mut order: Vec<usize> = (0..ROUTER_ROWS).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+        order.truncate(TOP_K);
+        let selected: Vec<f32> = order.iter().map(|&expert| logits[expert]).collect();
+        let max = selected[0];
+        let exps: Vec<f32> = selected.iter().map(|value| (value - max).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let weights: Vec<f32> = exps.iter().map(|value| value / sum).collect();
+
+        // Existing per-expert GPU path for the routed reference, in rank order.
+        let gate_handles: Vec<u64> = order.iter().map(|&expert| per_expert[expert].0).collect();
+        let up_handles: Vec<u64> = order.iter().map(|&expert| per_expert[expert].1).collect();
+        let down_handles: Vec<u64> = order.iter().map(|&expert| per_expert[expert].2).collect();
+        let reference_experts = backend
+            .expert_fused_batch(
+                &gate_handles,
+                &up_handles,
+                &down_handles,
+                &input,
+                HIDDEN,
+                INTERMEDIATE,
+                geometry.dtype,
+                geometry.block_bytes,
+                geometry.block_elements,
+                geometry.dtype,
+                geometry.block_bytes,
+                geometry.block_elements,
+            )
+            .expect("reference expert fused batch");
+        assert_eq!(reference_experts.len(), TOP_K * HIDDEN);
+
+        // Host scalar reference for the shared expert.
+        let gate_values = moe_chain_matvec(&shared_gate, INTERMEDIATE, HIDDEN, &input);
+        let up_values = moe_chain_matvec(&shared_up, INTERMEDIATE, HIDDEN, &input);
+        let activation: Vec<f32> = gate_values
+            .iter()
+            .zip(&up_values)
+            .map(|(&gate, &up)| (gate * (1.0f32 / (1.0f32 + (-gate).exp()))) * up)
+            .collect();
+        let shared_output = moe_chain_matvec(&shared_down, HIDDEN, INTERMEDIATE, &activation);
+        let mut gate_dot = 0.0f32;
+        for (weight, value) in scalar_gate.iter().zip(&input) {
+            gate_dot += weight * value;
+        }
+        let scale = 1.0f32 / (1.0f32 + (-gate_dot).exp());
+
+        for (has_scale, shared_multiplier) in [(true, scale), (false, 1.0f32)] {
+            let mut expected = vec![0.0f32; HIDDEN];
+            for (rank, &weight) in weights.iter().enumerate() {
+                for (slot, value) in expected
+                    .iter_mut()
+                    .zip(&reference_experts[rank * HIDDEN..(rank + 1) * HIDDEN])
+                {
+                    *slot += weight * value;
+                }
+            }
+            for (slot, &value) in expected.iter_mut().zip(&shared_output) {
+                *slot += value * shared_multiplier;
+            }
+            let mut actual = vec![0.0f32; HIDDEN];
+            backend
+                .moe_step_device(
+                    input_h,
+                    proj_h,
+                    &gate_handles,
+                    &up_handles,
+                    &down_handles,
+                    &weights,
+                    HIDDEN,
+                    INTERMEDIATE,
+                    ROUTER_ROWS,
+                    geometry,
+                    geometry,
+                    shared_down_h,
+                    has_scale.then_some(scale),
+                    buffers,
+                    &mut actual,
+                )
+                .expect("device MoE step");
+            assert_f32_close(
+                &actual,
+                &expected,
+                1e-4,
+                &format!("MoE device chain output (shared scale {has_scale})"),
+            );
+        }
+
+        for handle in [
+            router_h,
+            shared_gate_h,
+            shared_up_h,
+            shared_down_h,
+            input_h,
+            proj_h,
+            intermediate_h,
+            expert_out_h,
+            shared_act_h,
+            shared_out_h,
+            combined_h,
+        ] {
+            let _ = backend.free_raw(handle);
+        }
+        for (gate_h, up_h, down_h) in per_expert {
+            let _ = backend.free_raw(gate_h);
+            let _ = backend.free_raw(up_h);
+            let _ = backend.free_raw(down_h);
         }
     }
 }

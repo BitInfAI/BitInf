@@ -723,6 +723,93 @@ impl Qwen4RoutedExperts {
     }
 }
 
+/// Device buffers for the single-token MoE decode chain, owned by one
+/// [`Qwen4Moe`] instance and reused across tokens:
+/// `input` (hidden) -> `proj` (`[router logits | shared gate | shared up]`) ->
+/// `intermediate` (`[top_k, intermediate]` routed gate/up activations) ->
+/// `expert_out` (`[top_k, hidden]` routed outputs, rank order), plus
+/// `shared_act` (intermediate), `shared_out` (hidden) and `combined` (hidden).
+/// Every region is fully overwritten by the chain before it is read; there is
+/// no cross-token state in these buffers.
+struct MoeDeviceWorkspace {
+    base_handle: u64,
+    input_offset: usize,
+    proj_offset: usize,
+    intermediate_offset: usize,
+    expert_out_offset: usize,
+    shared_act_offset: usize,
+    shared_out_offset: usize,
+    combined_offset: usize,
+    hidden: usize,
+    intermediate: usize,
+    router_rows: usize,
+    top_k: usize,
+}
+
+impl MoeDeviceWorkspace {
+    fn handle(&self, offset: usize) -> u64 {
+        self.base_handle + (offset as u64) * std::mem::size_of::<f32>() as u64
+    }
+
+    fn step_buffers(&self) -> crate::cuda_backend::MoeStepBuffers {
+        crate::cuda_backend::MoeStepBuffers {
+            intermediate_handle: self.handle(self.intermediate_offset),
+            expert_out_handle: self.handle(self.expert_out_offset),
+            shared_act_handle: self.handle(self.shared_act_offset),
+            shared_out_handle: self.handle(self.shared_out_offset),
+            combined_handle: self.handle(self.combined_offset),
+        }
+    }
+}
+
+/// Count of completed device-chain MoE steps (tests assert the chain actually
+/// ran instead of silently falling back).
+#[cfg(test)]
+static MOE_DEVICE_CHAIN_RUNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// One zeroed device allocation carved into the float regions of
+/// [`MoeDeviceWorkspace`]. Returns `None` on overflow or allocation failure so
+/// the caller falls back to the host-orchestrated path.
+fn allocate_moe_device_workspace(
+    gpu: &crate::cuda_backend::CudaBackend,
+    hidden: usize,
+    intermediate: usize,
+    router_rows: usize,
+    top_k: usize,
+) -> Option<MoeDeviceWorkspace> {
+    let mut offset = 0usize;
+    let mut reserve = |len: usize| -> Option<usize> {
+        let start = offset;
+        offset = offset.checked_add(len)?;
+        Some(start)
+    };
+    let input_offset = reserve(hidden)?;
+    let proj_offset = reserve(router_rows.checked_add(intermediate.checked_mul(2)?)?)?;
+    let intermediate_offset = reserve(top_k.checked_mul(intermediate)?)?;
+    let expert_out_offset = reserve(top_k.checked_mul(hidden)?)?;
+    let shared_act_offset = reserve(intermediate)?;
+    let shared_out_offset = reserve(hidden)?;
+    let combined_offset = reserve(hidden)?;
+    let bytes = offset.checked_mul(std::mem::size_of::<f32>())?;
+    let zeros = vec![0u8; bytes];
+    let base_handle = gpu.upload_raw(&zeros).ok()?;
+    Some(MoeDeviceWorkspace {
+        base_handle,
+        input_offset,
+        proj_offset,
+        intermediate_offset,
+        expert_out_offset,
+        shared_act_offset,
+        shared_out_offset,
+        combined_offset,
+        hidden,
+        intermediate,
+        router_rows,
+        top_k,
+    })
+}
+
 struct Qwen4Moe {
     router: Linear,
     experts: Qwen4RoutedExperts,
@@ -732,6 +819,26 @@ struct Qwen4Moe {
     expert_weight_scale: f32,
     hidden_size: usize,
     rotated_dense: bool,
+    /// Lazily allocated device buffers for [`Self::forward_device_chain`].
+    device_workspace: Mutex<Option<MoeDeviceWorkspace>>,
+}
+
+impl Drop for Qwen4Moe {
+    fn drop(&mut self) {
+        let workspace = match self.device_workspace.get_mut() {
+            Ok(slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        let Some(workspace) = workspace else {
+            return;
+        };
+        let Some(backend) = crate::cuda_backend::global_gpu_backend() else {
+            return;
+        };
+        if let Ok(gpu) = backend.lock() {
+            let _ = gpu.free_raw(workspace.base_handle);
+        }
+    }
 }
 
 impl fmt::Debug for Qwen4Moe {
@@ -1226,6 +1333,192 @@ impl Qwen4Moe {
         Ok(outputs)
     }
 
+    /// Device-resident single-token MoE step (decode fast path).
+    ///
+    /// Step 1 (`bi_cuda_moe_route_device`): upload the input once and run one
+    /// quad GEMV for `[router logits | shared gate | shared up]`, copying only
+    /// the router rows back. The host then runs the unchanged top-k / softmax
+    /// / weight rules ([`Self::route_weights`]). Step 2
+    /// (`bi_cuda_moe_step_device`): routed expert gate/up + down read the
+    /// device input, the shared activation + down run on device, and the
+    /// combine kernel adds the top-k routed outputs in rank order plus the
+    /// (optionally scalar-gated) shared output before one synchronize + D2H.
+    ///
+    /// Returns `None` when any precondition is not met (rotated dense, no
+    /// shared expert, biases, matrices below the GPU dense threshold, packed
+    /// experts unavailable/folded/unsupported dtype, non-GPU, or a failed
+    /// device step), in which case the caller runs the original
+    /// host-orchestrated path unchanged. Two synchronizes per layer replace
+    /// the original three (router+shared gate/up, routed batch, shared down).
+    /// With `BITINF_MOE_PROFILE` set, the line keeps its original format; the
+    /// chained routed+shared step is reported as `routed` and `shared` is
+    /// `0.000` ms because both run inside the one device call.
+    /// `BITINF_SHARED_PROFILE`'s per-stage shared-expert line is not emitted on
+    /// this path for the same reason (the fallback path still prints it).
+    fn forward_device_chain(&self, input: &[f32]) -> Result<Option<Vec<f32>>, Qwen4ForwardError> {
+        if self.rotated_dense {
+            return Ok(None);
+        }
+        let Some(shared) = self.shared.as_ref() else {
+            return Ok(None);
+        };
+        if shared.rotated_dense {
+            return Ok(None);
+        }
+        let Qwen4RoutedExperts::Pack { provider, layer } = &self.experts else {
+            return Ok(None);
+        };
+        let hidden = self.hidden_size;
+        let intermediate = shared.gate.out_features();
+        let top_k = self.experts_per_token;
+        if input.len() != hidden
+            || intermediate == 0
+            || top_k == 0
+            || top_k > crate::cuda_backend::MOE_DEVICE_MAX_TOP_K
+        {
+            return Ok(None);
+        }
+        // The reference adds biases on the host after each projection; the
+        // device chain has no bias slots, so biased layers keep the old path.
+        if self.router.bias_values().is_some()
+            || shared.gate.bias_values().is_some()
+            || shared.up.bias_values().is_some()
+            || shared.down.bias_values().is_some()
+        {
+            return Ok(None);
+        }
+        if shared.gate.out_features() != intermediate
+            || shared.up.out_features() != intermediate
+            || shared.down.in_features() != intermediate
+            || shared.down.out_features() != hidden
+            || self.router.in_features() != hidden
+            || shared.gate.in_features() != hidden
+            || shared.up.in_features() != hidden
+        {
+            return Ok(None);
+        }
+        let Some(backend) = crate::cuda_backend::global_gpu_backend() else {
+            return Ok(None);
+        };
+        let Ok(mut gpu) = backend.lock() else {
+            return Ok(None);
+        };
+        let Some((router_handle, router_rows, router_cols)) =
+            self.router.gpu_handle_ready(&mut gpu)
+        else {
+            return Ok(None);
+        };
+        if router_cols != hidden || router_rows == 0 {
+            return Ok(None);
+        }
+        let Some((gate_handle, gate_rows, gate_cols)) = shared.gate.gpu_handle_ready(&mut gpu)
+        else {
+            return Ok(None);
+        };
+        let Some((up_handle, up_rows, up_cols)) = shared.up.gpu_handle_ready(&mut gpu) else {
+            return Ok(None);
+        };
+        let Some((down_handle, down_rows, down_cols)) = shared.down.gpu_handle_ready(&mut gpu)
+        else {
+            return Ok(None);
+        };
+        if gate_rows != intermediate
+            || gate_cols != hidden
+            || up_rows != intermediate
+            || up_cols != hidden
+            || down_rows != hidden
+            || down_cols != intermediate
+        {
+            return Ok(None);
+        }
+        let moe_profile = std::env::var_os("BITINF_MOE_PROFILE").is_some();
+        let mut workspace_slot = match self.device_workspace.lock() {
+            Ok(slot) => slot,
+            Err(_) => return Ok(None),
+        };
+        if workspace_slot.is_none() {
+            let Some(workspace) =
+                allocate_moe_device_workspace(&gpu, hidden, intermediate, router_rows, top_k)
+            else {
+                return Ok(None);
+            };
+            *workspace_slot = Some(workspace);
+        }
+        let Some(workspace) = workspace_slot.as_ref() else {
+            return Ok(None);
+        };
+        if workspace.hidden != hidden
+            || workspace.intermediate != intermediate
+            || workspace.router_rows != router_rows
+            || workspace.top_k != top_k
+        {
+            return Ok(None);
+        }
+
+        let route_start = std::time::Instant::now();
+        let mut logits = vec![0.0f32; router_rows];
+        if gpu
+            .moe_route_device(
+                input,
+                workspace.handle(workspace.input_offset),
+                router_handle,
+                router_rows,
+                gate_handle,
+                up_handle,
+                intermediate,
+                workspace.handle(workspace.proj_offset),
+                &mut logits,
+                hidden,
+            )
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let router_ms = route_start.elapsed().as_secs_f64() * 1000.0;
+        let (base, weights) = self.route_weights(&logits)?;
+        let routed_start = std::time::Instant::now();
+        let Some(batch) = provider.prepare_routed_gpu(*layer, &base.experts, &gpu)? else {
+            return Ok(None);
+        };
+        let shared_scale = match &shared.scalar_gate {
+            Some(gate) => Some(sigmoid(dot(gate, input)?)),
+            None => None,
+        };
+        let mut output = vec![0.0f32; hidden];
+        if gpu
+            .moe_step_device(
+                workspace.handle(workspace.input_offset),
+                workspace.handle(workspace.proj_offset),
+                &batch.gate_handles,
+                &batch.up_handles,
+                &batch.down_handles,
+                &weights,
+                hidden,
+                intermediate,
+                router_rows,
+                batch.gate_up_geometry,
+                batch.down_geometry,
+                down_handle,
+                shared_scale,
+                workspace.step_buffers(),
+                &mut output,
+            )
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let routed_ms = routed_start.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(test)]
+        MOE_DEVICE_CHAIN_RUNS.fetch_add(1, Ordering::Relaxed);
+        if moe_profile {
+            eprintln!(
+                "bitinf: moe router={:.3}ms routed={:.3}ms shared={:.3}ms",
+                router_ms, routed_ms, 0.0
+            );
+        }
+        Ok(Some(output))
+    }
+
     fn forward(&self, input: &[f32]) -> Result<Vec<f32>, Qwen4ForwardError> {
         let rotated_dense_input = if self.rotated_dense {
             let mut values = input.to_vec();
@@ -1235,6 +1528,11 @@ impl Qwen4Moe {
             None
         };
         let router_input = rotated_dense_input.as_deref().unwrap_or(input);
+        if !self.rotated_dense {
+            if let Some(output) = self.forward_device_chain(input)? {
+                return Ok(output);
+            }
+        }
         let moe_profile = std::env::var_os("BITINF_MOE_PROFILE").is_some();
         let moe_start = std::time::Instant::now();
         // Router and the shared expert's gate/up all read the same projection
@@ -5994,6 +6292,16 @@ struct PackedExpertProvider {
     gpu_disabled: AtomicBool,
 }
 
+/// GPU handles and matrix geometry of the routed experts selected for one
+/// device-chain MoE step, in top-k rank order.
+struct MoeRoutedGpuBatch {
+    gate_handles: Vec<u64>,
+    up_handles: Vec<u64>,
+    down_handles: Vec<u64>,
+    gate_up_geometry: crate::cuda_backend::MoeExpertGeometry,
+    down_geometry: crate::cuda_backend::MoeExpertGeometry,
+}
+
 impl PackedExpertProvider {
     #[allow(dead_code)]
     fn from_pack(
@@ -6618,6 +6926,128 @@ impl PackedExpertProvider {
                 .map(|chunk| chunk.to_vec())
                 .collect(),
         ))
+    }
+
+    /// Resolve (uploading on a cache miss) the selected experts' GPU handles
+    /// for the chained single-token MoE step. Mirrors the precondition checks
+    /// of [`Self::forward_batch_gpu`] but leaves the expert computation to
+    /// `bi_cuda_moe_step_device`. Returns `None` when the GPU path is
+    /// unavailable so the caller falls back to the existing path.
+    fn prepare_routed_gpu(
+        &self,
+        layer: usize,
+        experts: &[usize],
+        backend: &crate::cuda_backend::CudaBackend,
+    ) -> Result<Option<MoeRoutedGpuBatch>, Qwen4ForwardError> {
+        if self.gpu_disabled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(gpu) = &self.gpu else {
+            return Ok(None);
+        };
+        if layer >= self.layers.len() {
+            return Err(Qwen4ForwardError::InvalidState {
+                message: format!("packed layer {layer} is outside {}", self.layers.len()),
+            });
+        }
+        let layer_info = &self.layers[layer];
+        if layer_info.hadamard_gate_up_folded || layer_info.hadamard_down_folded {
+            return Ok(None);
+        }
+        let gate_up_type = layer_info.gate_up_type;
+        let down_type = layer_info.down_type;
+        if !Self::gpu_supported(gate_up_type) || !Self::gpu_supported(down_type) {
+            return Ok(None);
+        }
+        if experts.is_empty() || experts.len() > crate::cuda_backend::MOE_DEVICE_MAX_TOP_K {
+            return Ok(None);
+        }
+        for &expert in experts {
+            if expert >= self.experts_per_layer {
+                return Ok(None);
+            }
+        }
+        let gu_block_elements = gate_up_type.block_elements();
+        let down_block_elements = down_type.block_elements();
+        if !self.hidden_size.is_multiple_of(gu_block_elements)
+            || !self.intermediate_size.is_multiple_of(down_block_elements)
+        {
+            return Ok(None);
+        }
+        let gpu_stats = std::env::var_os("BITINF_GPU_STATS").is_some();
+        let gpu_start = gpu_stats.then(std::time::Instant::now);
+        let mut raws = Vec::with_capacity(experts.len());
+        for &expert in experts {
+            raws.push(self.load_raw_expert(layer, expert, layer_info)?);
+        }
+        let mut state = match gpu.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.gpu_unavailable("GPU expert cache mutex poisoned");
+                return Ok(None);
+            }
+        };
+        // Pin every handle this step references so a late upload cannot evict
+        // an earlier one before the combined launch synchronizes.
+        let mut protected = std::collections::HashSet::with_capacity(experts.len() * 3);
+        for &expert in experts {
+            for role in 0..3u8 {
+                protected.insert((layer, expert, role));
+            }
+        }
+        let mut gates = Vec::with_capacity(experts.len());
+        let mut ups = Vec::with_capacity(experts.len());
+        let mut downs = Vec::with_capacity(experts.len());
+        for (index, &expert) in experts.iter().enumerate() {
+            let raw = &raws[index];
+            let Some(gate) =
+                state.get_or_upload_protected((layer, expert, 0), &raw.gate, backend, &protected)
+            else {
+                self.gpu_unavailable("raw gate upload failed or exceeds GPU cache budget");
+                return Ok(None);
+            };
+            let Some(up) =
+                state.get_or_upload_protected((layer, expert, 1), &raw.up, backend, &protected)
+            else {
+                self.gpu_unavailable("raw up upload failed or exceeds GPU cache budget");
+                return Ok(None);
+            };
+            let Some(down) =
+                state.get_or_upload_protected((layer, expert, 2), &raw.down, backend, &protected)
+            else {
+                self.gpu_unavailable("raw down upload failed or exceeds GPU cache budget");
+                return Ok(None);
+            };
+            gates.push(gate);
+            ups.push(up);
+            downs.push(down);
+        }
+        if let Some(gpu_start) = gpu_start {
+            eprintln!(
+                "bitinf: GPU expert cache layer={} entries={} bytes={} hits={} misses={} batch_ms={:.3}",
+                layer,
+                state.entries.len(),
+                state.bytes,
+                state.hits,
+                state.misses,
+                gpu_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(Some(MoeRoutedGpuBatch {
+            gate_handles: gates,
+            up_handles: ups,
+            down_handles: downs,
+            gate_up_geometry: crate::cuda_backend::MoeExpertGeometry {
+                dtype: gate_up_type.ggml_type_id() as i32,
+                block_bytes: gate_up_type.block_bytes(),
+                block_elements: gu_block_elements,
+            },
+            down_geometry: crate::cuda_backend::MoeExpertGeometry {
+                dtype: down_type.ggml_type_id() as i32,
+                block_bytes: down_type.block_bytes(),
+                block_elements: down_block_elements,
+            },
+        }))
     }
 
     /// Grouped routed-expert GPU batch. Each `(expert, token rows)` group
@@ -7924,6 +8354,7 @@ fn load_qwen4_moe(
         expert_weight_scale: profile.weight_scale,
         hidden_size,
         rotated_dense,
+        device_workspace: Mutex::new(None),
     })
 }
 
@@ -15009,6 +15440,7 @@ mod tests {
             expert_weight_scale,
             hidden_size: hidden,
             rotated_dense,
+            device_workspace: Mutex::new(None),
         }
     }
 
@@ -15336,5 +15768,182 @@ mod tests {
             .map(|input| moe.forward(input).expect("per-token MoE forward"))
             .collect();
         assert_rows_close(&batch, &expected, 1e-5, "grouped MoE batch");
+    }
+
+    /// Reference single-token MoE forward using the original host-orchestrated
+    /// path: fused router + shared gate/up group GEMV, packed per-token GPU
+    /// expert batch, host activation / weighted sum / shared merge. Only used
+    /// to compare against the device chain in tests.
+    fn moe_reference_forward(moe: &Qwen4Moe, input: &[f32]) -> Vec<f32> {
+        let rotated_dense_input = if moe.rotated_dense {
+            let mut values = input.to_vec();
+            fwht128_in_place(&mut values, "moe_reference_forward").expect("fwht");
+            Some(values)
+        } else {
+            None
+        };
+        let router_input = rotated_dense_input.as_deref().unwrap_or(input);
+        let fused_shared = moe.shared.as_ref().and_then(|shared| {
+            moe.router
+                .gpu_forward_dense_group(&[&shared.gate, &shared.up], router_input)
+                .map(<[Vec<f32>; 3]>::try_from)
+        });
+        let (logits, shared_pair) = match fused_shared {
+            Some(Ok([router_logits, gate, up])) => (router_logits, Some((gate, up))),
+            _ => (moe.router.forward(router_input).expect("router"), None),
+        };
+        let (base, weights) = moe.route_weights(&logits).expect("route weights");
+        let mut output = vec![0.0f32; moe.hidden_size];
+        let gpu_outputs = if let Qwen4RoutedExperts::Pack { provider, layer } = &moe.experts {
+            provider
+                .forward_batch_gpu(*layer, &base.experts, input)
+                .expect("routed GPU experts")
+        } else {
+            None
+        };
+        let expert_outputs: Vec<Vec<f32>> = match gpu_outputs {
+            Some(outputs) => outputs,
+            None => moe
+                .expert_outputs_cpu(&base.experts, input)
+                .expect("routed CPU experts"),
+        };
+        for (expert_output, &weight) in expert_outputs.into_iter().zip(&weights) {
+            for (slot, value) in output.iter_mut().zip(expert_output) {
+                *slot += weight * value;
+            }
+        }
+        if let Some(shared) = &moe.shared {
+            let mut shared_output = match shared_pair {
+                Some((gate, up)) => shared
+                    .forward_after_gate_up(gate, up, 0.0, 0.0, 0.0, std::time::Instant::now())
+                    .expect("shared after gate_up"),
+                None => shared.forward(input).expect("shared"),
+            };
+            if let Some(gate) = &shared.scalar_gate {
+                let scale = sigmoid(dot(gate, router_input).expect("scalar gate dot"));
+                for value in &mut shared_output {
+                    *value *= scale;
+                }
+            }
+            for (slot, value) in output.iter_mut().zip(shared_output) {
+                *slot += value;
+            }
+        }
+        output
+    }
+
+    /// End-to-end device-chain MoE parity: a 128-expert Q2_0 pack with hidden
+    /// 2048 / intermediate 128 puts the router and shared projections above the
+    /// GPU dense threshold, so `forward()` takes the chained device path while
+    /// the reference helper keeps the original host-orchestrated path. Skips
+    /// when no CUDA expert backend was opened.
+    #[test]
+    fn moe_device_chain_matches_reference_forward() {
+        let dir = PackTempDir::new("q2-moe-device-chain");
+        const HIDDEN: usize = 2048;
+        const INTERMEDIATE: usize = 128;
+        const EXPERTS: usize = 128;
+        const TOP_K: usize = 2;
+        const BLOCK_ELEMENTS: usize = 64;
+        const BLOCK_BYTES: usize = 18;
+        let gate_bytes = (HIDDEN / BLOCK_ELEMENTS) * BLOCK_BYTES * INTERMEDIATE;
+        let down_bytes = (INTERMEDIATE / BLOCK_ELEMENTS) * BLOCK_BYTES * HIDDEN;
+        let blob_bytes = gate_bytes * 2 + down_bytes;
+        assert_eq!(blob_bytes % BLOCK_BYTES, 0);
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_byte = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let mut experts = Vec::with_capacity(blob_bytes * EXPERTS);
+        for _ in 0..EXPERTS {
+            for _ in 0..blob_bytes / BLOCK_BYTES {
+                let half_bits: u16 = 0x2800 | ((next_byte() as u16) & 0x03ff);
+                experts.extend_from_slice(&half_bits.to_le_bytes());
+                for _ in 2..BLOCK_BYTES {
+                    experts.push(next_byte());
+                }
+            }
+        }
+        std::fs::write(dir.path.join("experts.bin"), &experts).expect("write experts");
+        std::fs::write(dir.path.join("dense.bin"), [0u8; 4]).expect("write dummy dense");
+        std::fs::write(
+            dir.path.join("index.txt"),
+            "# pack index v3\n# align 64 pool 64 tensors 1\ndummy 0 2 0 4 0 4 1 0 0 0 0 0 0 0 0 0 0 0\n",
+        )
+        .expect("write index");
+        let table = format!(
+            "# native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off (n_expert {EXPERTS}, total {})\n0 42 42 0 {blob_bytes} 0 {gate_bytes} {}\n",
+            experts.len(),
+            gate_bytes * 2
+        );
+        std::fs::write(dir.path.join("native_experts.txt"), table).expect("write table");
+        let pack = PackModel::open(&dir.path).expect("open pack");
+        let provider = PackedExpertProvider::from_pack(&pack, 1, HIDDEN, INTERMEDIATE, EXPERTS)
+            .expect("provider layout")
+            .expect("layer table provider");
+        if provider.gpu.is_none() {
+            eprintln!("skipping MoE device-chain parity: CUDA expert backend unavailable");
+            return;
+        }
+        let moe = Qwen4Moe {
+            router: moe_fixture_linear(EXPERTS, HIDDEN, 7),
+            experts: Qwen4RoutedExperts::Pack {
+                provider: Arc::clone(&provider),
+                layer: 0,
+            },
+            shared: Some(SharedExpert {
+                gate: moe_fixture_linear(INTERMEDIATE, HIDDEN, 9_001),
+                up: moe_fixture_linear(INTERMEDIATE, HIDDEN, 9_002),
+                down: moe_fixture_linear(HIDDEN, INTERMEDIATE, 9_003),
+                scalar_gate: Some(moe_fixture_vector(HIDDEN, 9_004)),
+                rotated_dense: false,
+            }),
+            experts_per_token: TOP_K,
+            normalize_top_k_weights: true,
+            expert_weight_scale: 1.0,
+            hidden_size: HIDDEN,
+            rotated_dense: false,
+            device_workspace: Mutex::new(None),
+        };
+        for seed in [0x51u64, 0x52] {
+            let input = moe_fixture_vector(HIDDEN, seed);
+            let expected = moe_reference_forward(&moe, &input);
+            let runs_before = MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+            let actual = moe.forward(&input).expect("device-chain MoE forward");
+            assert_eq!(
+                MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed),
+                runs_before + 1,
+                "forward() must take the device chain, not the fallback"
+            );
+            assert_eq!(actual.len(), expected.len());
+            let mut max_diff = 0.0f32;
+            for (actual, expected) in actual.iter().zip(&expected) {
+                max_diff = max_diff.max((actual - expected).abs());
+            }
+            eprintln!("MoE device chain token {seed:#x}: max |diff| = {max_diff:.3e}");
+            assert!(
+                max_diff <= 1e-4,
+                "MoE device chain token {seed:#x}: max abs diff {max_diff} > 1e-4"
+            );
+        }
+        assert!(
+            moe.device_workspace
+                .lock()
+                .expect("workspace lock")
+                .is_some(),
+            "device chain must have allocated its workspace"
+        );
+        let state = provider
+            .gpu
+            .as_ref()
+            .expect("gpu state")
+            .lock()
+            .expect("gpu lock");
+        assert_eq!(state.entries.len() % 3, 0);
+        assert!(state.entries.len() >= TOP_K * 3);
+        assert!(state.entries.len() <= TOP_K * 3 * 2);
     }
 }

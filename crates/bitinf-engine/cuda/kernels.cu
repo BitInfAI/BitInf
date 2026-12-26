@@ -1376,6 +1376,64 @@ extern "C" __global__ void bi_hc_read_up(
     }
 }
 
+// Single-token MoE device chain helpers. `BiMoeWeights` carries the final
+// top-k route weights (weight scaling / top-k normalization already applied on
+// the host), so the combine kernel can reproduce the reference accumulation
+// order: rank 0..top_k-1 routed additions followed by the (optionally
+// scalar-gated) shared-expert output. Products and sums use round-to-nearest
+// intrinsics so they are not contracted into FMAs and stay comparable to the
+// host f32 reference.
+#define BI_MOE_MAX_TOP_K 64
+struct BiMoeWeights {
+    float weights[BI_MOE_MAX_TOP_K];
+};
+
+// Shared-expert activation: one thread per intermediate element, matching the
+// host `silu(gate) * up` grouping (`silu` = g * (1 / (1 + exp(-g)))).
+extern "C" __global__ void bi_moe_shared_act(
+    const float *gate,
+    const float *up,
+    float *out,
+    int intermediate)
+{
+    int index = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index >= intermediate) {
+        return;
+    }
+    float gate_value = gate[index];
+    float silu = gate_value * (1.0f / (1.0f + expf(-gate_value)));
+    out[index] = silu * up[index];
+}
+
+// Routed + shared combine: one thread per hidden element. `expert_out` is
+// [top_k, hidden] in top-k rank order; `shared_out` is the shared down
+// projection output for the same token.
+extern "C" __global__ void bi_moe_combine(
+    const float *expert_out,
+    const float *shared_out,
+    BiMoeWeights weights,
+    int top_k,
+    int hidden,
+    float shared_scale,
+    int has_shared_scale,
+    float *out)
+{
+    int index = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index >= hidden) {
+        return;
+    }
+    float acc = 0.0f;
+    for (int rank = 0; rank < top_k; ++rank) {
+        acc = __fadd_rn(acc, __fmul_rn(weights.weights[rank],
+                                       expert_out[(long long)rank * hidden + index]));
+    }
+    float shared = shared_out[index];
+    if (has_shared_scale != 0) {
+        shared = __fmul_rn(shared, shared_scale);
+    }
+    out[index] = __fadd_rn(acc, shared);
+}
+
 #ifndef __CUDA_ARCH__
 // Host-side C ABI launchers (CUDA Driver API).
 //
@@ -1425,6 +1483,8 @@ struct BiCudaState {
     CUfunction hc_read_norm;
     CUfunction hc_read_down;
     CUfunction hc_read_up;
+    CUfunction moe_shared_act;
+    CUfunction moe_combine;
     CUdevice device;
     CUcontext context;
     CUdeviceptr scratch_in;
@@ -1476,6 +1536,8 @@ void bi_cuda_reset_functions() {
     bi_cuda_state.hc_read_norm = nullptr;
     bi_cuda_state.hc_read_down = nullptr;
     bi_cuda_state.hc_read_up = nullptr;
+    bi_cuda_state.moe_shared_act = nullptr;
+    bi_cuda_state.moe_combine = nullptr;
 }
 
 int bi_cuda_ensure_context(char *errbuf, size_t errlen) {
@@ -1593,7 +1655,7 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         bi_cuda_unload_module();
         return failure;
     }
-    const char *names[20] = {
+    const char *names[22] = {
         "bi_gemv_f32",
         "bi_matmul_f32",
         "bi_gemv_quant_raw",
@@ -1614,8 +1676,10 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         "bi_hc_read_norm",
         "bi_hc_read_down",
         "bi_hc_read_up",
+        "bi_moe_shared_act",
+        "bi_moe_combine",
     };
-    CUfunction *slots[20] = {
+    CUfunction *slots[22] = {
         &bi_cuda_state.gemv,
         &bi_cuda_state.matmul,
         &bi_cuda_state.quant_gemv,
@@ -1636,8 +1700,10 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         &bi_cuda_state.hc_read_norm,
         &bi_cuda_state.hc_read_down,
         &bi_cuda_state.hc_read_up,
+        &bi_cuda_state.moe_shared_act,
+        &bi_cuda_state.moe_combine,
     };
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 22; ++i) {
         result = cuModuleGetFunction(slots[i], bi_cuda_state.module, names[i]);
         if (result != CUDA_SUCCESS) {
             int failure = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, names[i], result);
@@ -2481,6 +2547,220 @@ extern "C" int bi_cuda_hc_read_f32(
     copy_result = cuMemcpyDtoH(out, d_mixed, out_bytes);
     if (copy_result != CUDA_SUCCESS) {
         return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(hc read out)", copy_result);
+    }
+    return BI_LAUNCH_OK;
+}
+
+// Single-token MoE device chain, step 1 (route): copy the MoE input into its
+// device buffer and run one quad GEMV for [router logits | shared gate |
+// shared up] into `out_handle` (router rows first). Only the router rows are
+// copied back after the single synchronize; the shared gate/up rows stay on
+// device for bi_cuda_moe_step_device. The quad kernel reduction order matches
+// bi_gemv_f32 row for row, so the router logits are identical to a separate
+// single-matrix GEMV.
+extern "C" int bi_cuda_moe_route_device(
+    const float *input, unsigned long long input_handle,
+    unsigned long long router_handle, int router_rows,
+    unsigned long long shared_gate_handle, unsigned long long shared_up_handle,
+    int shared_rows, unsigned long long out_handle,
+    float *logits_out, int hidden,
+    char *errbuf, size_t errlen) {
+    if (bi_cuda_state.gemv_quad == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA gemv_f32_quad is not loaded");
+    }
+    if (input == nullptr || input_handle == 0 || router_handle == 0 ||
+        shared_gate_handle == 0 || shared_up_handle == 0 || out_handle == 0 ||
+        logits_out == nullptr || router_rows <= 0 || shared_rows <= 0 || hidden <= 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_moe_route_device: invalid arguments");
+    }
+    long long total_rows = (long long)router_rows + 2LL * (long long)shared_rows;
+    if (total_rows > 2147483647LL) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_moe_route_device: total rows exceeds i32");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    const size_t input_bytes = (size_t)hidden * sizeof(float);
+    CUdeviceptr d_input = (CUdeviceptr)input_handle;
+    CUresult result = cuMemcpyHtoD(d_input, input, input_bytes);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(moe input)", result);
+    }
+    CUdeviceptr d_router = (CUdeviceptr)router_handle;
+    CUdeviceptr d_gate = (CUdeviceptr)shared_gate_handle;
+    CUdeviceptr d_up = (CUdeviceptr)shared_up_handle;
+    CUdeviceptr d_zero = 0;
+    CUdeviceptr d_out = (CUdeviceptr)out_handle;
+    int rows_a = router_rows;
+    int rows_b = shared_rows;
+    int rows_c = shared_rows;
+    int rows_d = 0;
+    void *params[] = {&d_router, &d_gate, &d_up, &d_zero, &d_input, &d_out,
+                      &rows_a, &rows_b, &rows_c, &rows_d, &hidden};
+    result = cuLaunchKernel(bi_cuda_state.gemv_quad, (unsigned int)total_rows, 1, 1,
+                            256, 1, 1, 256 * sizeof(float), nullptr, params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe route gemv)", result);
+    }
+    CUresult sync_result = cuCtxSynchronize();
+    if (sync_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(moe route)", sync_result);
+    }
+    result = cuMemcpyDtoH(logits_out, d_out, (size_t)router_rows * sizeof(float));
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(moe logits)", result);
+    }
+    return BI_LAUNCH_OK;
+}
+
+// Single-token MoE device chain, step 2: shared activation from the device
+// gate/up rows written by step 1, shared down through the same bi_gemv_f32
+// kernel/reduction the reference dense path uses, routed expert gate/up and
+// down batch kernels reading the device input, then the combine kernel
+// (top-k routed outputs in rank order, then the optionally scalar-gated shared
+// output). Everything stays in caller-provided device buffers; the combined
+// vector is copied back after a single synchronize.
+extern "C" int bi_cuda_moe_step_device(
+    unsigned long long input_handle, unsigned long long proj_handle,
+    const unsigned long long *gate_handles, const unsigned long long *up_handles,
+    const unsigned long long *down_handles, int n_experts, const float *weights,
+    int hidden, int intermediate, int router_rows,
+    int gu_blocks_per_row, int gu_block_bytes, int gu_dtype, int gu_block_elements,
+    int down_blocks_per_row, int down_block_bytes, int down_dtype, int down_block_elements,
+    unsigned long long shared_down_handle, int has_shared_scale, float shared_scale,
+    unsigned long long intermediate_handle, unsigned long long expert_out_handle,
+    unsigned long long shared_act_handle, unsigned long long shared_out_handle,
+    unsigned long long combined_handle, float *out,
+    char *errbuf, size_t errlen) {
+    if (bi_cuda_state.gemv == nullptr || bi_cuda_state.expert_gate_up == nullptr ||
+        bi_cuda_state.expert_down == nullptr || bi_cuda_state.moe_shared_act == nullptr ||
+        bi_cuda_state.moe_combine == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA MoE device-chain kernels are not loaded");
+    }
+    if (input_handle == 0 || proj_handle == 0 || gate_handles == nullptr ||
+        up_handles == nullptr || down_handles == nullptr || weights == nullptr ||
+        n_experts <= 0 || n_experts > BI_MOE_MAX_TOP_K || hidden <= 0 || intermediate <= 0 ||
+        router_rows <= 0 || shared_down_handle == 0 || intermediate_handle == 0 ||
+        expert_out_handle == 0 || shared_act_handle == 0 || shared_out_handle == 0 ||
+        combined_handle == 0 || out == nullptr ||
+        gu_blocks_per_row <= 0 || gu_block_bytes <= 0 || gu_block_elements <= 0 ||
+        down_blocks_per_row <= 0 || down_block_bytes <= 0 || down_block_elements <= 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_moe_step_device: invalid arguments");
+    }
+    switch (gu_dtype) {
+        case 18: case 20: case 21: case 22: case 23: case 42: break;
+        default: return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_moe_step_device: unsupported gate/up dtype");
+    }
+    switch (down_dtype) {
+        case 18: case 20: case 21: case 22: case 23: case 42: break;
+        default: return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_moe_step_device: unsupported down dtype");
+    }
+    if (hidden % gu_block_elements != 0 || intermediate % down_block_elements != 0 ||
+        gu_blocks_per_row != hidden / gu_block_elements ||
+        down_blocks_per_row != intermediate / down_block_elements ||
+        gu_block_elements > 256 || 256 % gu_block_elements != 0 ||
+        down_block_elements > 256 || 256 % down_block_elements != 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_moe_step_device: block geometry does not match shape");
+    }
+    const long long gate_up_blocks = (long long)n_experts * (long long)intermediate;
+    const long long down_blocks = (long long)n_experts * (long long)hidden;
+    if (gate_up_blocks > 2147483647LL || down_blocks > 2147483647LL) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_moe_step_device: launch grid exceeds CUDA limits");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    // One metadata upload holds the gate/up/down handle arrays (each
+    // n_experts * 8 bytes, so the three arrays stay 8-byte aligned).
+    const size_t handles_bytes = (size_t)n_experts * sizeof(unsigned long long);
+    const size_t meta_bytes = 3 * handles_bytes;
+    unsigned char *meta = (unsigned char *)malloc(meta_bytes);
+    if (meta == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_ALLOC, "bi_cuda_moe_step_device: host metadata allocation failed");
+    }
+    memcpy(meta, gate_handles, handles_bytes);
+    memcpy(meta + handles_bytes, up_handles, handles_bytes);
+    memcpy(meta + 2 * handles_bytes, down_handles, handles_bytes);
+    int status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_in, &bi_cuda_state.scratch_in_bytes,
+                                        meta_bytes, "scratch moe handles", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) {
+        free(meta);
+        return status;
+    }
+    CUdeviceptr d_meta = bi_cuda_state.scratch_in;
+    CUresult copy_result = cuMemcpyHtoD(d_meta, meta, meta_bytes);
+    free(meta);
+    if (copy_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(moe handles)", copy_result);
+    }
+    CUdeviceptr d_gate = d_meta;
+    CUdeviceptr d_up = d_meta + handles_bytes;
+    CUdeviceptr d_down = d_meta + 2 * handles_bytes;
+    CUdeviceptr d_input = (CUdeviceptr)input_handle;
+    CUdeviceptr d_proj = (CUdeviceptr)proj_handle;
+    CUdeviceptr d_shared_gate = d_proj + (size_t)router_rows * sizeof(float);
+    CUdeviceptr d_shared_up = d_shared_gate + (size_t)intermediate * sizeof(float);
+    CUdeviceptr d_shared_down = (CUdeviceptr)shared_down_handle;
+    CUdeviceptr d_intermediate = (CUdeviceptr)intermediate_handle;
+    CUdeviceptr d_expert_out = (CUdeviceptr)expert_out_handle;
+    CUdeviceptr d_shared_act = (CUdeviceptr)shared_act_handle;
+    CUdeviceptr d_shared_out = (CUdeviceptr)shared_out_handle;
+    CUdeviceptr d_combined = (CUdeviceptr)combined_handle;
+    BiMoeWeights route_weights = {};
+    for (int rank = 0; rank < n_experts; ++rank) {
+        route_weights.weights[rank] = weights[rank];
+    }
+    // Shared-expert activation (one thread per intermediate element).
+    void *act_params[] = {&d_shared_gate, &d_shared_up, &d_shared_act, &intermediate};
+    CUresult result = cuLaunchKernel(bi_cuda_state.moe_shared_act,
+                                     (unsigned int)(((long long)intermediate + 255) / 256), 1, 1,
+                                     256, 1, 1, 0, nullptr, act_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe_shared_act)", result);
+    }
+    // Shared down: the same dense GEMV kernel and reduction as the reference.
+    void *shared_down_params[] = {&d_shared_down, &d_shared_act, &d_shared_out, &hidden, &intermediate};
+    result = cuLaunchKernel(bi_cuda_state.gemv, (unsigned int)hidden, 1, 1,
+                            256, 1, 1, 256 * sizeof(float), nullptr, shared_down_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe shared down)", result);
+    }
+    // Routed experts: gate/up + SiLU into [n_experts, intermediate].
+    void *gate_up_params[] = {&d_gate, &d_up, &n_experts, &d_input, &d_intermediate,
+                              &hidden, &intermediate, &gu_blocks_per_row, &gu_block_bytes,
+                              &gu_dtype, &gu_block_elements};
+    result = cuLaunchKernel(bi_cuda_state.expert_gate_up, (unsigned int)gate_up_blocks, 1, 1,
+                            256, 1, 1, 2 * 256 * sizeof(float), nullptr, gate_up_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe expert gate_up)", result);
+    }
+    // Routed experts: down into [n_experts, hidden] in top-k rank order.
+    void *down_params[] = {&d_down, &n_experts, &d_intermediate, &d_expert_out,
+                           &hidden, &intermediate, &down_blocks_per_row, &down_block_bytes,
+                           &down_dtype, &down_block_elements};
+    result = cuLaunchKernel(bi_cuda_state.expert_down, (unsigned int)down_blocks, 1, 1,
+                            256, 1, 1, 256 * sizeof(float), nullptr, down_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe expert down)", result);
+    }
+    // Weighted routed sum (rank order) + shared output.
+    void *combine_params[] = {&d_expert_out, &d_shared_out, &route_weights, &n_experts,
+                              &hidden, &shared_scale, &has_shared_scale, &d_combined};
+    result = cuLaunchKernel(bi_cuda_state.moe_combine,
+                            (unsigned int)(((long long)hidden + 255) / 256), 1, 1,
+                            256, 1, 1, 0, nullptr, combine_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe combine)", result);
+    }
+    CUresult sync_result = cuCtxSynchronize();
+    if (sync_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(moe step)", sync_result);
+    }
+    copy_result = cuMemcpyDtoH(out, d_combined, (size_t)hidden * sizeof(float));
+    if (copy_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(moe out)", copy_result);
     }
     return BI_LAUNCH_OK;
 }
