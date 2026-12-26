@@ -1,0 +1,22 @@
+[package]
+name = "bitinf-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitinf-core = { path = "../bitinf-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tower = { version = "0.5", features = ["util"] }
+hyper = { version = "1", features = ["http1", "server"] }
+bitinf-engine = { path = "../bitinf-engine" }
+bitinf-control = { path = "../bitinf-control" }
+minijinja.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+regex.workspace = true
