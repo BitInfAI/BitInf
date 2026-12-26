@@ -4371,7 +4371,9 @@ impl Qwen4Engine {
     ///   which they consume state, so each layer's KV rows land in the same
     ///   order as the sequential path. GDN layers go through
     ///   `GdnMixer::forward_batch`, which either batches the input projections
-    ///   or falls back to per-token `forward`; attention stays per token.
+    ///   or falls back to per-token `forward`; attention layers go through
+    ///   `forward_qwen4_attention_batch`, which batches the projections over
+    ///   the T tokens while appending/attending each token in order.
     /// * `last_trunk_streams` and `last_logits` reflect the last token only.
     ///
     /// `BITINF_PROFILE` prints one line per token with the sequential format.
@@ -4469,29 +4471,41 @@ impl Qwen4Engine {
                 }
             }
 
-            // 3b. hc_attn.read for every token.
+            // 3b. hc_attn.read for every token (batched when the GPU path is
+            //     available; `read_batch` falls back to per-token `read`).
             let mut attn_mixed: Vec<Vec<f32>> = Vec::with_capacity(token_count);
             let mut attn_inject: Vec<Vec<f32>> = Vec::with_capacity(token_count);
-            for t in 0..token_count {
+            {
                 let hc_start = std::time::Instant::now();
-                let read = self.layers[layer_index].hc_attn.read(&residuals[t])?;
-                let inject = read.inject.ok_or_else(|| Qwen4ForwardError::InvalidState {
-                    message: format!("layer {layer_label:?} hc_attn has no injection"),
-                })?;
-                attn_mixed.push(read.mixed);
-                attn_inject.push(inject);
-                profile_hc[t] += hc_start.elapsed();
+                let reads = self.layers[layer_index].hc_attn.read_batch(&residuals)?;
+                if reads.len() != token_count {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!(
+                            "layer {layer_label:?} hc_attn.read_batch returned {} rows for {token_count} tokens",
+                            reads.len()
+                        ),
+                    });
+                }
+                let per_token_hc = hc_start.elapsed() / token_count as u32;
+                for (t, read) in reads.into_iter().enumerate() {
+                    let inject = read.inject.ok_or_else(|| Qwen4ForwardError::InvalidState {
+                        message: format!("layer {layer_label:?} hc_attn has no injection"),
+                    })?;
+                    attn_mixed.push(read.mixed);
+                    attn_inject.push(inject);
+                    profile_hc[t] += per_token_hc;
+                }
             }
 
             // 3c. Mixer for every token in token order. GDN consumes its T
             //     inputs through `GdnMixer::forward_batch` (which advances conv
             //     history and recurrent state strictly in token order and
             //     itself falls back to per-token `forward` when the batched
-            //     projections are unavailable); attention appends one KV row
-            //     per token inside `forward_qwen4_attention`, so the order is
-            //     preserved either way.
-            let mut mixer_outputs: Vec<Vec<f32>> = Vec::with_capacity(token_count);
-            match &mut self.layers[layer_index].kind {
+            //     projections are unavailable); attention computes all T tokens
+            //     through `forward_qwen4_attention_batch`, which appends and
+            //     attends one token at a time in order, so state consumption is
+            //     unchanged.
+            let mixer_outputs = match &mut self.layers[layer_index].kind {
                 Qwen4LayerKind::Gdn(mixer) => {
                     let mixer_start = std::time::Instant::now();
                     let outputs = mixer.forward_batch(&attn_mixed)?;
@@ -4503,61 +4517,111 @@ impl Qwen4Engine {
                         profile_gdn[t] += per_token;
                         profile_mixer[t] += per_token;
                     }
-                    mixer_outputs = outputs;
+                    outputs
                 }
                 Qwen4LayerKind::Attention(weights) => {
+                    let mixer_start = std::time::Instant::now();
+                    let attn_start = std::time::Instant::now();
+                    // One batched call for all T tokens: the q/k/v
+                    // (plus QSA indexer) and o projections are issued per
+                    // matrix for the whole batch, while per-token norm, RoPE,
+                    // fp16 rounding and causal cache appends stay sequential.
+                    let outputs = forward_qwen4_attention_batch(
+                        &self.rope,
+                        &self.attention,
+                        weights,
+                        &attn_mixed,
+                        positions,
+                        start_pos,
+                        self.config.mrope_sections.as_deref(),
+                        self.fp16_kv_cache,
+                    )?;
+                    // The batch reports one aggregate duration per group, so the
+                    // per-token profile arrays get an equal share; the
+                    // BITINF_PROFILE output shape stays one line per token.
+                    let per_token_attn = attn_start.elapsed() / token_count as u32;
+                    let per_token_mixer = mixer_start.elapsed() / token_count as u32;
                     for t in 0..token_count {
-                        let mixer_start = std::time::Instant::now();
-                        let attn_start = std::time::Instant::now();
-                        let out = forward_qwen4_attention(
-                            &self.rope,
-                            &self.attention,
-                            weights,
-                            &attn_mixed[t],
-                            start_pos + t,
-                            positions[t],
-                            self.config.mrope_sections.as_deref(),
-                            self.fp16_kv_cache,
-                        )?;
-                        profile_attn[t] += attn_start.elapsed();
-                        profile_mixer[t] += mixer_start.elapsed();
-                        mixer_outputs.push(out);
+                        profile_attn[t] += per_token_attn;
+                        profile_mixer[t] += per_token_mixer;
                     }
+                    outputs
                 }
-            }
+            };
 
-            // 3d. hc_attn.write + hc_ffn.read for every token.
+            // 3d. hc_attn.write + hc_ffn.read for every token; both use the
+            //     batch helpers (`write_batch` applies each token's gate
+            //     update independently, `read_batch` projects all rows at once
+            //     and falls back to per-token `read`).
             let mut ffn_mixed: Vec<Vec<f32>> = Vec::with_capacity(token_count);
             let mut ffn_inject: Vec<Vec<f32>> = Vec::with_capacity(token_count);
-            for t in 0..token_count {
+            {
                 let hc_start = std::time::Instant::now();
                 let layer = &self.layers[layer_index];
                 let written =
                     layer
                         .hc_attn
-                        .write(&residuals[t], &mixer_outputs[t], &attn_inject[t])?;
-                let read = layer.hc_ffn.read(&written)?;
-                let inject = read.inject.ok_or_else(|| Qwen4ForwardError::InvalidState {
-                    message: format!("layer {layer_label:?} hc_ffn has no injection"),
-                })?;
-                residuals[t] = written;
-                ffn_mixed.push(read.mixed);
-                ffn_inject.push(inject);
-                profile_hc[t] += hc_start.elapsed();
+                        .write_batch(&residuals, &mixer_outputs, &attn_inject)?;
+                if written.len() != token_count {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!(
+                            "layer {layer_label:?} hc_attn.write_batch returned {} rows for {token_count} tokens",
+                            written.len()
+                        ),
+                    });
+                }
+                let reads = layer.hc_ffn.read_batch(&written)?;
+                if reads.len() != token_count {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!(
+                            "layer {layer_label:?} hc_ffn.read_batch returned {} rows for {token_count} tokens",
+                            reads.len()
+                        ),
+                    });
+                }
+                let per_token_hc = hc_start.elapsed() / token_count as u32;
+                for (t, (written, read)) in written.into_iter().zip(reads).enumerate() {
+                    let inject = read.inject.ok_or_else(|| Qwen4ForwardError::InvalidState {
+                        message: format!("layer {layer_label:?} hc_ffn has no injection"),
+                    })?;
+                    residuals[t] = written;
+                    ffn_mixed.push(read.mixed);
+                    ffn_inject.push(inject);
+                    profile_hc[t] += per_token_hc;
+                }
             }
 
-            // 3e. MoE + hc_ffn.write for every token.
-            for t in 0..token_count {
-                let moe_start = std::time::Instant::now();
+            // 3e. MoE for every token, then one batched hc_ffn.write. MoE and
+            //     the per-token gate write are independent between tokens.
+            let mut moe_outputs: Vec<Vec<f32>> = Vec::with_capacity(token_count);
+            {
                 let layer = &self.layers[layer_index];
-                let moe_output = layer.moe.forward(&ffn_mixed[t])?;
-                profile_moe[t] += moe_start.elapsed();
+                for t in 0..token_count {
+                    let moe_start = std::time::Instant::now();
+                    let moe_output = layer.moe.forward(&ffn_mixed[t])?;
+                    profile_moe[t] += moe_start.elapsed();
+                    moe_outputs.push(moe_output);
+                }
+            }
+            {
                 let hc_start = std::time::Instant::now();
+                let layer = &self.layers[layer_index];
                 let written = layer
                     .hc_ffn
-                    .write(&residuals[t], &moe_output, &ffn_inject[t])?;
-                residuals[t] = written;
-                profile_hc[t] += hc_start.elapsed();
+                    .write_batch(&residuals, &moe_outputs, &ffn_inject)?;
+                if written.len() != token_count {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!(
+                            "layer {layer_label:?} hc_ffn.write_batch returned {} rows for {token_count} tokens",
+                            written.len()
+                        ),
+                    });
+                }
+                let per_token_hc = hc_start.elapsed() / token_count as u32;
+                for (t, written) in written.into_iter().enumerate() {
+                    residuals[t] = written;
+                    profile_hc[t] += per_token_hc;
+                }
             }
         }
 
@@ -4662,6 +4726,170 @@ fn apply_mrope_heads(
     Ok(())
 }
 
+/// Per-token dense-attention inputs after head split, q/k norm, RoPE/M-RoPE and
+/// optional fp16 KV rounding. Shared by the single-token and batched paths so
+/// both apply the exact same arithmetic in the same order.
+struct DenseAttentionToken {
+    query: Vec<f32>,
+    key: Vec<f32>,
+    value: Vec<f32>,
+    gates: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_qwen4_dense_attention_token(
+    rope: &Rope,
+    attention: &Attention,
+    q_norm: &RmsNorm,
+    k_norm: &RmsNorm,
+    q_full: &[f32],
+    mut key: Vec<f32>,
+    mut value: Vec<f32>,
+    position: usize,
+    mrope_position: Qwen4Position3D,
+    mrope_sections: Option<&[usize]>,
+    fp16_kv_cache: bool,
+) -> Result<DenseAttentionToken, Qwen4ForwardError> {
+    let num_heads = attention.num_heads();
+    let num_kv_heads = attention.num_kv_heads();
+    let head_dim = attention.head_dim();
+    let expected_q_full =
+        num_heads
+            .checked_mul(2 * head_dim)
+            .ok_or(ForwardError::ShapeOverflow {
+                operation: "qwen4_attention",
+            })?;
+    if q_full.len() != expected_q_full {
+        return Err(Qwen4ForwardError::InvalidState {
+            message: format!(
+                "q_proj produced {} values, expected {expected_q_full}",
+                q_full.len()
+            ),
+        });
+    }
+    let mut query = Vec::with_capacity(num_heads * head_dim);
+    let mut gates = Vec::with_capacity(num_heads * head_dim);
+    for head in 0..num_heads {
+        let base = head * 2 * head_dim;
+        query.extend_from_slice(&q_full[base..base + head_dim]);
+        gates.extend_from_slice(&q_full[base + head_dim..base + 2 * head_dim]);
+    }
+    for head in query.chunks_exact_mut(head_dim) {
+        let normalized = q_norm.forward(head)?;
+        head.copy_from_slice(&normalized);
+    }
+    for head in key.chunks_exact_mut(head_dim) {
+        let normalized = k_norm.forward(head)?;
+        head.copy_from_slice(&normalized);
+    }
+    if let Some(sections) = mrope_sections {
+        // Section-wise 3D M-RoPE: temporal/height/width stream positions drive
+        // the corresponding half-split rotary pairs. With text positions all
+        // streams are equal and this reduces exactly to standard half-split rope.
+        apply_mrope_heads(
+            &mut query,
+            num_heads,
+            head_dim,
+            rope.rotary_dim(),
+            rope.base(),
+            sections,
+            mrope_position,
+        )?;
+        apply_mrope_heads(
+            &mut key,
+            num_kv_heads,
+            head_dim,
+            rope.rotary_dim(),
+            rope.base(),
+            sections,
+            mrope_position,
+        )?;
+    } else {
+        // Text mode without sections: exact existing standard half-split rope.
+        rope.apply_heads(&mut query, num_heads, position)?;
+        rope.apply_heads(&mut key, num_kv_heads, position)?;
+    }
+    if fp16_kv_cache {
+        // external q4lite's default attention state stores K/V in an fp16 pool
+        // after q/k norm+rope; round them before the cache append and keep the
+        // attention arithmetic in F32.
+        for element in &mut key {
+            *element = round_f16(*element);
+        }
+        for element in &mut value {
+            *element = round_f16(*element);
+        }
+    }
+    Ok(DenseAttentionToken {
+        query,
+        key,
+        value,
+        gates,
+    })
+}
+
+/// Multiply each attention head by the sigmoid of its query-gate head.
+fn apply_qwen4_attention_gates(attended: &mut [f32], gates: &[f32], head_dim: usize) {
+    for (output_head, gate_head) in attended
+        .chunks_exact_mut(head_dim)
+        .zip(gates.chunks_exact(head_dim))
+    {
+        for index in 0..head_dim {
+            output_head[index] *= sigmoid(gate_head[index]);
+        }
+    }
+}
+
+/// Apply one dense linear to every row: use the multi-token GPU GEMV when it is
+/// available (all rows in one call) and otherwise fall back to the per-token
+/// `Linear::forward` for every row, in token order.
+fn qwen4_project_rows(
+    linear: &Linear,
+    inputs: &[Vec<f32>],
+) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
+    if let Some(batch) = linear.gpu_forward_dense_multi(inputs) {
+        if batch.len() == inputs.len() {
+            return Ok(batch);
+        }
+    }
+    let mut outputs = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        outputs.push(linear.forward(input)?);
+    }
+    Ok(outputs)
+}
+
+/// Split a flat `[tokens, width]` output into rows, optionally applying FWHT128
+/// to each row (the `dense_rot=1` output rotation before `o_proj`).
+fn qwen4_split_attention_rows(
+    flat: &[f32],
+    token_count: usize,
+    width: usize,
+    rotate: bool,
+    operation: &'static str,
+) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
+    let expected = token_count
+        .checked_mul(width)
+        .ok_or(ForwardError::ShapeOverflow { operation })?;
+    if flat.len() != expected {
+        return Err(Qwen4ForwardError::InvalidState {
+            message: format!(
+                "{operation} produced {} values, expected {expected} ({token_count} tokens x {width})",
+                flat.len()
+            ),
+        });
+    }
+    let mut rows = Vec::with_capacity(token_count);
+    for row in flat.chunks_exact(width) {
+        let mut row = row.to_vec();
+        if rotate {
+            fwht128_in_place(&mut row, operation)?;
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_qwen4_attention(
     rope: &Rope,
@@ -4673,8 +4901,6 @@ fn forward_qwen4_attention(
     mrope_sections: Option<&[usize]>,
     fp16_kv_cache: bool,
 ) -> Result<Vec<f32>, Qwen4ForwardError> {
-    let num_heads = attention.num_heads();
-    let num_kv_heads = attention.num_kv_heads();
     let head_dim = attention.head_dim();
     let rotated_input = if weights.rotated_dense {
         let mut values = input.to_vec();
@@ -4719,90 +4945,204 @@ fn forward_qwen4_attention(
         return Ok(weights.o_proj.forward(&attended)?);
     }
     let q_full = weights.q_proj.forward(projection_input)?;
-    let mut key = weights.k_proj.forward(projection_input)?;
-    let mut value = weights.v_proj.forward(projection_input)?;
-    let expected_q_full =
-        num_heads
-            .checked_mul(2 * head_dim)
-            .ok_or(ForwardError::ShapeOverflow {
-                operation: "qwen4_attention",
-            })?;
-    if q_full.len() != expected_q_full {
-        return Err(Qwen4ForwardError::InvalidState {
-            message: format!(
-                "q_proj produced {} values, expected {expected_q_full}",
-                q_full.len()
-            ),
-        });
-    }
-    let mut query = Vec::with_capacity(num_heads * head_dim);
-    let mut gates = Vec::with_capacity(num_heads * head_dim);
-    for head in 0..num_heads {
-        let base = head * 2 * head_dim;
-        query.extend_from_slice(&q_full[base..base + head_dim]);
-        gates.extend_from_slice(&q_full[base + head_dim..base + 2 * head_dim]);
-    }
-    for head in query.chunks_exact_mut(head_dim) {
-        let normalized = weights.q_norm.forward(head)?;
-        head.copy_from_slice(&normalized);
-    }
-    for head in key.chunks_exact_mut(head_dim) {
-        let normalized = weights.k_norm.forward(head)?;
-        head.copy_from_slice(&normalized);
-    }
-    if let Some(sections) = mrope_sections {
-        // Section-wise 3D M-RoPE: temporal/height/width stream positions drive
-        // the corresponding half-split rotary pairs. With text positions all
-        // streams are equal and this reduces exactly to standard half-split rope.
-        apply_mrope_heads(
-            &mut query,
-            num_heads,
-            head_dim,
-            rope.rotary_dim(),
-            rope.base(),
-            sections,
-            mrope_position,
-        )?;
-        apply_mrope_heads(
-            &mut key,
-            num_kv_heads,
-            head_dim,
-            rope.rotary_dim(),
-            rope.base(),
-            sections,
-            mrope_position,
-        )?;
-    } else {
-        // Text mode without sections: exact existing standard half-split rope.
-        rope.apply_heads(&mut query, num_heads, position)?;
-        rope.apply_heads(&mut key, num_kv_heads, position)?;
-    }
-    if fp16_kv_cache {
-        // external q4lite's default attention state stores K/V in an fp16 pool
-        // after q/k norm+rope; round them before the cache append and keep the
-        // attention arithmetic in F32.
-        for element in &mut key {
-            *element = round_f16(*element);
-        }
-        for element in &mut value {
-            *element = round_f16(*element);
-        }
-    }
-    let mut attended = attention.forward_step(&query, &key, &value, &mut weights.cache)?;
-    for (output_head, gate_head) in attended
-        .chunks_exact_mut(head_dim)
-        .zip(gates.chunks_exact(head_dim))
-    {
-        for index in 0..head_dim {
-            output_head[index] *= sigmoid(gate_head[index]);
-        }
-    }
+    let key = weights.k_proj.forward(projection_input)?;
+    let value = weights.v_proj.forward(projection_input)?;
+    let prepared = prepare_qwen4_dense_attention_token(
+        rope,
+        attention,
+        &weights.q_norm,
+        &weights.k_norm,
+        &q_full,
+        key,
+        value,
+        position,
+        mrope_position,
+        mrope_sections,
+        fp16_kv_cache,
+    )?;
+    let mut attended = attention.forward_step(
+        &prepared.query,
+        &prepared.key,
+        &prepared.value,
+        &mut weights.cache,
+    )?;
+    apply_qwen4_attention_gates(&mut attended, &prepared.gates, head_dim);
     if weights.rotated_dense {
         // attn_output.weight is stored rotated (W H128 on its K axis nh*head_dim)
         // with dense_rot=1; rotate the gated attention output before o_proj.
         fwht128_in_place(&mut attended, "forward_qwen4_attention")?;
     }
     Ok(weights.o_proj.forward(&attended)?)
+}
+
+/// Batched prefill counterpart of [`forward_qwen4_attention`]: runs all
+/// `T = inputs.len()` tokens of one attention layer with the q/k/v (and, for
+/// QSA, the fused indexer) projections issued as one multi-token GEMV per
+/// matrix, plus one batched `o_proj`. Every per-token operation (norms,
+/// RoPE/M-RoPE at `positions[t]`, optional fp16 KV rounding, attention over
+/// the shared cache in ascending token order, query gate) is unchanged, so the
+/// outputs equal the sequential `forward_qwen4_attention` calls performed in
+/// token order.
+///
+/// `start_pos` must equal the attention cache length before the batch. The
+/// dense branch delegates to `Attention::forward`, which appends and scores
+/// one token at a time, so causality and partial-failure cache semantics are
+/// the sequential ones. The QSA branch passes `tokens = T` to
+/// `Qwen4Qsa::forward_projected_at`, whose internal loop is the sequential
+/// math. Projection fallback (when the GPU multi-GEMV is unavailable) uses
+/// per-row `Linear::forward` for every row before any cache mutation.
+#[allow(clippy::too_many_arguments)]
+fn forward_qwen4_attention_batch(
+    rope: &Rope,
+    attention: &Attention,
+    weights: &mut Qwen4AttentionWeights,
+    inputs: &[Vec<f32>],
+    positions: &[Qwen4Position3D],
+    start_pos: usize,
+    mrope_sections: Option<&[usize]>,
+    fp16_kv_cache: bool,
+) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
+    let token_count = inputs.len();
+    if token_count == 0 || positions.len() != token_count {
+        return Err(Qwen4ForwardError::InvalidConfig {
+            operation: "forward_qwen4_attention_batch",
+            message: format!(
+                "needs a non-empty batch with positions.len() == inputs.len(); got {} inputs and {} positions",
+                token_count,
+                positions.len()
+            ),
+        });
+    }
+    let hidden = weights.q_proj.in_features();
+    for (token, input) in inputs.iter().enumerate() {
+        if input.len() != hidden {
+            return Err(Qwen4ForwardError::InvalidConfig {
+                operation: "forward_qwen4_attention_batch",
+                message: format!(
+                    "token {token} input has {} values, expected {hidden}",
+                    input.len()
+                ),
+            });
+        }
+    }
+    let cache_len = match weights.qsa.as_ref() {
+        Some(qsa) => qsa.cache.len(),
+        None => weights.cache.len(),
+    };
+    if cache_len != start_pos {
+        return Err(Qwen4ForwardError::InvalidState {
+            message: format!(
+                "attention cache length {cache_len} does not match batch start position {start_pos}"
+            ),
+        });
+    }
+
+    // dense_rot=1 rotates each layer input row before the projections.
+    let projection_inputs: Vec<Vec<f32>> = if weights.rotated_dense {
+        let mut rotated = Vec::with_capacity(token_count);
+        for input in inputs {
+            let mut values = input.clone();
+            fwht128_in_place(&mut values, "forward_qwen4_attention_batch")?;
+            rotated.push(values);
+        }
+        rotated
+    } else {
+        inputs.to_vec()
+    };
+
+    if let Some(qsa) = weights.qsa.as_mut() {
+        let QsaRuntime {
+            block,
+            cache,
+            indexer_qk_proj,
+            q_norm_raw,
+            k_norm_raw,
+            indexer_q_norm_raw,
+            indexer_k_norm_raw,
+        } = qsa.as_mut();
+        // With dense_rot=1 all four projection matrices (q/k/v and the fused
+        // indexer q/k rows) are stored rotated, so QSA receives FWHT128(x).
+        let q = qwen4_project_rows(&weights.q_proj, &projection_inputs)?;
+        let k = qwen4_project_rows(&weights.k_proj, &projection_inputs)?;
+        let v = qwen4_project_rows(&weights.v_proj, &projection_inputs)?;
+        let indexer_qk = qwen4_project_rows(indexer_qk_proj, &projection_inputs)?;
+        let projections = Qwen4QsaProjections {
+            tokens: token_count,
+            q: q.concat(),
+            k: k.concat(),
+            v: v.concat(),
+            indexer_qk: indexer_qk.concat(),
+        };
+        let norms = Qwen4QsaNormWeights {
+            q_norm: q_norm_raw,
+            k_norm: k_norm_raw,
+            indexer_q_norm: indexer_q_norm_raw,
+            indexer_k_norm: indexer_k_norm_raw,
+        };
+        let attended = block
+            .forward_projected_at(&norms, &projections, positions, cache)
+            .map_err(map_qsa_error)?;
+        let rows = qwen4_split_attention_rows(
+            &attended,
+            token_count,
+            weights.o_proj.in_features(),
+            weights.rotated_dense,
+            "forward_qwen4_attention_batch::qsa",
+        )?;
+        return qwen4_project_rows(&weights.o_proj, &rows);
+    }
+
+    let q_full_rows = qwen4_project_rows(&weights.q_proj, &projection_inputs)?;
+    let key_rows = qwen4_project_rows(&weights.k_proj, &projection_inputs)?;
+    let value_rows = qwen4_project_rows(&weights.v_proj, &projection_inputs)?;
+    let query_width = attention.num_heads() * attention.head_dim();
+    let kv_width = attention.num_kv_heads() * attention.head_dim();
+    let mut queries = Vec::with_capacity(token_count * query_width);
+    let mut keys = Vec::with_capacity(token_count * kv_width);
+    let mut values = Vec::with_capacity(token_count * kv_width);
+    let mut gates = Vec::with_capacity(token_count * query_width);
+    for t in 0..token_count {
+        let prepared = prepare_qwen4_dense_attention_token(
+            rope,
+            attention,
+            &weights.q_norm,
+            &weights.k_norm,
+            &q_full_rows[t],
+            key_rows[t].clone(),
+            value_rows[t].clone(),
+            start_pos + t,
+            positions[t],
+            mrope_sections,
+            fp16_kv_cache,
+        )?;
+        queries.extend_from_slice(&prepared.query);
+        keys.extend_from_slice(&prepared.key);
+        values.extend_from_slice(&prepared.value);
+        gates.extend_from_slice(&prepared.gates);
+    }
+    // Appends and scores one token at a time in ascending order: query t sees
+    // cached positions 0..=start_pos+t only, exactly like T sequential calls.
+    let attended = attention.forward(&queries, &keys, &values, token_count, &mut weights.cache)?;
+    let mut rows = qwen4_split_attention_rows(
+        &attended,
+        token_count,
+        query_width,
+        false,
+        "forward_qwen4_attention_batch",
+    )?;
+    for (t, row) in rows.iter_mut().enumerate() {
+        apply_qwen4_attention_gates(
+            row,
+            &gates[t * query_width..(t + 1) * query_width],
+            attention.head_dim(),
+        );
+        if weights.rotated_dense {
+            // Rotate the gated attention output before o_proj, as in the
+            // single-token path.
+            fwht128_in_place(row, "forward_qwen4_attention_batch")?;
+        }
+    }
+    qwen4_project_rows(&weights.o_proj, &rows)
 }
 
 #[derive(Debug)]
@@ -13519,5 +13859,264 @@ mod tests {
             table.row(rows - 1).expect("sparse embedding row"),
             dense_row
         );
+    }
+
+    /// The batched attention layer path must produce rows, dense/QSA cache
+    /// contents and QSA indexer state identical to calling the single-token
+    /// `forward_qwen4_attention` for each token in order. Covers plain dense,
+    /// dense with M-RoPE sections, fp16 KV rounding, and QSA (including a
+    /// T=13 batch that exercises indexer pooling/top-k across the batch).
+    #[test]
+    fn attention_batch_matches_sequential_layer_forward() {
+        type AttentionBatchCase = (&'static str, fn() -> Vec<u8>, usize, bool, &'static [usize]);
+        let cases: [AttentionBatchCase; 5] = [
+            (
+                "dense",
+                || hybrid_model_bytes(HybridVariant::Normal),
+                8,
+                false,
+                &[1, 2, 5],
+            ),
+            (
+                "dense-mrope-sections",
+                || hybrid_model_bytes(HybridVariant::MRopeValid),
+                8,
+                false,
+                &[1, 2, 5],
+            ),
+            (
+                "dense-fp16-kv",
+                || hybrid_model_bytes(HybridVariant::Normal),
+                8,
+                true,
+                &[1, 2, 5],
+            ),
+            (
+                "qsa",
+                || hybrid_model_bytes(HybridVariant::Qsa),
+                16,
+                false,
+                &[1, 2, 5, 13],
+            ),
+            (
+                "qsa-fp16-flag",
+                || hybrid_model_bytes(HybridVariant::Qsa),
+                16,
+                true,
+                &[1, 2, 5, 13],
+            ),
+        ];
+        for (case_name, bytes_fn, context_length, fp16_kv_cache, token_counts) in cases {
+            let bytes = bytes_fn();
+            let file = TempFile::new(case_name, &bytes);
+            let model =
+                Model::open(ModelConfig::new(&file.path)).expect("open attention batch fixture");
+            for &token_count in token_counts {
+                for &start_pos in &[0usize, 3usize] {
+                    if start_pos + token_count > context_length {
+                        continue;
+                    }
+                    let options = Qwen4LoadOptions {
+                        fp16_kv_cache,
+                        ..Qwen4LoadOptions::default()
+                    };
+                    let mut batch_engine = Qwen4Engine::from_model_with_options(&model, &options)
+                        .expect("build batch engine");
+                    let mut seq_engine = Qwen4Engine::from_model_with_options(&model, &options)
+                        .expect("build sequential engine");
+                    for position in 0..start_pos {
+                        let token = 1 + position % 3;
+                        let batch_logits = batch_engine
+                            .forward_token(token, position)
+                            .expect("prime batch engine");
+                        let seq_logits = seq_engine
+                            .forward_token(token, position)
+                            .expect("prime sequential engine");
+                        assert_eq!(batch_logits, seq_logits, "priming diverged");
+                    }
+                    let layer_index = batch_engine.config().attention_layers[0];
+                    let hidden = batch_engine.config().hidden_size;
+                    let mrope_sections = batch_engine.config().mrope_sections.clone();
+                    let inputs: Vec<Vec<f32>> = (0..token_count)
+                        .map(|t| fixture_vec(hidden, 200 + t as i64))
+                        .collect();
+                    let positions: Vec<Qwen4Position3D> = (start_pos..start_pos + token_count)
+                        .map(Qwen4Position3D::text)
+                        .collect();
+                    let label = format!("{case_name} T={token_count} start_pos={start_pos}");
+
+                    let batch_outputs = {
+                        let engine = &mut batch_engine;
+                        let Qwen4LayerKind::Attention(weights) =
+                            &mut engine.layers[layer_index].kind
+                        else {
+                            panic!("fixture layer {layer_index} is not attention");
+                        };
+                        forward_qwen4_attention_batch(
+                            &engine.rope,
+                            &engine.attention,
+                            weights,
+                            &inputs,
+                            &positions,
+                            start_pos,
+                            mrope_sections.as_deref(),
+                            engine.fp16_kv_cache,
+                        )
+                        .expect("batched attention")
+                    };
+                    let seq_outputs = {
+                        let engine = &mut seq_engine;
+                        let Qwen4LayerKind::Attention(weights) =
+                            &mut engine.layers[layer_index].kind
+                        else {
+                            panic!("fixture layer {layer_index} is not attention");
+                        };
+                        let mut outputs = Vec::with_capacity(token_count);
+                        for t in 0..token_count {
+                            outputs.push(
+                                forward_qwen4_attention(
+                                    &engine.rope,
+                                    &engine.attention,
+                                    weights,
+                                    &inputs[t],
+                                    start_pos + t,
+                                    positions[t],
+                                    mrope_sections.as_deref(),
+                                    engine.fp16_kv_cache,
+                                )
+                                .expect("sequential attention"),
+                            );
+                        }
+                        outputs
+                    };
+                    assert_eq!(batch_outputs, seq_outputs, "outputs differ for {label}");
+
+                    let Qwen4LayerKind::Attention(batch_weights) =
+                        &batch_engine.layers[layer_index].kind
+                    else {
+                        unreachable!();
+                    };
+                    let Qwen4LayerKind::Attention(seq_weights) =
+                        &seq_engine.layers[layer_index].kind
+                    else {
+                        unreachable!();
+                    };
+                    if let (Some(batch_qsa), Some(seq_qsa)) =
+                        (batch_weights.qsa.as_ref(), seq_weights.qsa.as_ref())
+                    {
+                        let batch_cache = &batch_qsa.cache;
+                        let seq_cache = &seq_qsa.cache;
+                        assert_eq!(batch_cache.len(), start_pos + token_count, "{label}");
+                        assert_eq!(batch_cache.len(), seq_cache.len(), "{label}");
+                        assert_eq!(
+                            batch_cache.pooled_group_count(),
+                            seq_cache.pooled_group_count(),
+                            "{label}"
+                        );
+                        assert_eq!(batch_cache.positions(), seq_cache.positions(), "{label}");
+                        for token in 0..batch_cache.len() {
+                            assert_eq!(
+                                batch_cache.key(token).expect("batch key"),
+                                seq_cache.key(token).expect("seq key"),
+                                "QSA key {token} differs for {label}"
+                            );
+                            assert_eq!(
+                                batch_cache.value(token).expect("batch value"),
+                                seq_cache.value(token).expect("seq value"),
+                                "QSA value {token} differs for {label}"
+                            );
+                            assert_eq!(
+                                batch_cache.raw_indexer_key(token).expect("batch raw key"),
+                                seq_cache.raw_indexer_key(token).expect("seq raw key"),
+                                "QSA raw indexer key {token} differs for {label}"
+                            );
+                        }
+                        for group in 0..batch_cache.pooled_group_count() {
+                            assert_eq!(
+                                batch_cache.pooled_key(group).expect("batch pooled key"),
+                                seq_cache.pooled_key(group).expect("seq pooled key"),
+                                "QSA pooled key {group} differs for {label}"
+                            );
+                        }
+                    } else {
+                        assert!(batch_weights.qsa.is_none() && seq_weights.qsa.is_none());
+                        assert_eq!(
+                            batch_weights.cache.len(),
+                            start_pos + token_count,
+                            "{label}"
+                        );
+                        assert_eq!(
+                            batch_weights.cache.len(),
+                            seq_weights.cache.len(),
+                            "{label}"
+                        );
+                        assert_eq!(
+                            batch_weights.cache.keys(),
+                            seq_weights.cache.keys(),
+                            "dense keys differ for {label}"
+                        );
+                        assert_eq!(
+                            batch_weights.cache.values(),
+                            seq_weights.cache.values(),
+                            "dense values differ for {label}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `forward_qwen4_attention_batch` validates the cache length before any
+    /// mutation and rejects an empty or mismatched batch.
+    #[test]
+    fn attention_batch_rejects_bad_preconditions_without_mutating_cache() {
+        let bytes = hybrid_model_bytes(HybridVariant::Normal);
+        let file = TempFile::new("attn-batch-guards", &bytes);
+        let model = Model::open(ModelConfig::new(&file.path)).expect("open guard fixture");
+        let mut engine = Qwen4Engine::from_model(&model).expect("build guard engine");
+        let layer_index = engine.config().attention_layers[0];
+        let hidden = engine.config().hidden_size;
+        let inputs = vec![fixture_vec(hidden, 300), fixture_vec(hidden, 301)];
+        let positions = vec![Qwen4Position3D::text(0), Qwen4Position3D::text(1)];
+
+        let engine_ref = &mut engine;
+        let Qwen4LayerKind::Attention(weights) = &mut engine_ref.layers[layer_index].kind else {
+            panic!("fixture layer {layer_index} is not attention");
+        };
+        let cache_before = weights.cache.keys().to_vec();
+        let err = forward_qwen4_attention_batch(
+            &engine_ref.rope,
+            &engine_ref.attention,
+            weights,
+            &inputs,
+            &positions,
+            1,
+            None,
+            false,
+        )
+        .expect_err("wrong start_pos must be rejected");
+        assert!(
+            matches!(err, Qwen4ForwardError::InvalidState { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(weights.cache.len(), 0);
+        assert_eq!(weights.cache.keys(), cache_before.as_slice());
+
+        let empty_err = forward_qwen4_attention_batch(
+            &engine_ref.rope,
+            &engine_ref.attention,
+            weights,
+            &[],
+            &[],
+            0,
+            None,
+            false,
+        )
+        .expect_err("empty batch must be rejected");
+        assert!(
+            matches!(empty_err, Qwen4ForwardError::InvalidConfig { .. }),
+            "unexpected error: {empty_err:?}"
+        );
+        assert_eq!(weights.cache.len(), 0);
     }
 }
