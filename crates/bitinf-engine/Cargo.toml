@@ -1,0 +1,17 @@
+[package]
+name = "bitinf-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitinf-core = { path = "../bitinf-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+regex.workspace = true
+bitinf-control = { path = "../bitinf-control" }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.29"
