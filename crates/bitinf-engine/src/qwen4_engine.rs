@@ -3158,7 +3158,7 @@ impl Qwen4Engine {
         start_pos: usize,
         position: Qwen4Position3D,
     ) -> Result<Vec<f32>, Qwen4ForwardError> {
-        self.forward_token_with_embedding(token_id, start_pos, position, None)
+        self.forward_token_with_embedding(token_id, start_pos, position, None, true)
     }
 
     /// Prefill a non-empty prompt from `start_pos` with text positions and
@@ -3227,11 +3227,25 @@ impl Qwen4Engine {
         for (offset, &position) in positions.iter().enumerate() {
             self.validate_position(position, start_pos + offset)?;
         }
+        let batch_flag = std::env::var("BITINF_PREFILL_BATCH")
+            .map(|value| !matches!(value.trim(), "0" | "false" | "False" | "off" | "OFF"))
+            .unwrap_or(false);
+        let last_index = prompt_tokens.len() - 1;
         let mut last_logits = Vec::new();
         for (offset, (&token_id, &position)) in
             prompt_tokens.iter().zip(positions.iter()).enumerate()
         {
-            last_logits = self.forward_token_at(token_id, start_pos + offset, position)?;
+            if batch_flag && offset != last_index {
+                let _ = self.forward_token_with_embedding(
+                    token_id,
+                    start_pos + offset,
+                    position,
+                    None,
+                    false,
+                )?;
+            } else {
+                last_logits = self.forward_token_at(token_id, start_pos + offset, position)?;
+            }
         }
         Ok(last_logits)
     }
@@ -3591,9 +3605,15 @@ impl Qwen4Engine {
                             operation: "Qwen4Engine::prefill_expanded_image_prompt",
                             message: format!("image {image_index} row {row_index} is out of range"),
                         })?;
-                self.forward_token_with_embedding(token, cache_pos, position, Some(embedding))?
+                self.forward_token_with_embedding(
+                    token,
+                    cache_pos,
+                    position,
+                    Some(embedding),
+                    true,
+                )?
             } else {
-                self.forward_token_with_embedding(token, cache_pos, position, None)?
+                self.forward_token_with_embedding(token, cache_pos, position, None, true)?
             };
             last_logits = logits;
         }
@@ -4016,6 +4036,7 @@ impl Qwen4Engine {
             start_pos,
             position,
             Some(vision_embedding),
+            true,
         )
     }
 
@@ -4025,6 +4046,7 @@ impl Qwen4Engine {
         start_pos: usize,
         position: Qwen4Position3D,
         vision_embedding: Option<&[f32]>,
+        compute_output: bool,
     ) -> Result<Vec<f32>, Qwen4ForwardError> {
         if let Some(poison) = &self.poisoned {
             return Err(Qwen4ForwardError::InvalidState {
@@ -4072,6 +4094,7 @@ impl Qwen4Engine {
             start_pos,
             position,
             vision_embedding,
+            compute_output,
         ) {
             Ok(logits) => {
                 self.position = previous + 1;
@@ -4164,6 +4187,7 @@ impl Qwen4Engine {
         position: usize,
         mrope_position: Qwen4Position3D,
         vision_embedding: Option<&[f32]>,
+        compute_output: bool,
     ) -> Result<Vec<f32>, Qwen4ForwardError> {
         let is_image = vision_embedding.is_some();
         let token_i64 = if is_image {
@@ -4278,10 +4302,15 @@ impl Qwen4Engine {
 
         self.last_trunk_streams = residual.clone();
         let output_start = std::time::Instant::now();
-        let collapsed = self.final_mixer.read(&residual)?.mixed;
-        let logits = self.output.forward(&collapsed)?;
+        let logits = if compute_output {
+            let collapsed = self.final_mixer.read(&residual)?.mixed;
+            let logits = self.output.forward(&collapsed)?;
+            self.last_logits = logits.clone();
+            logits
+        } else {
+            Vec::new()
+        };
         let profile_output = output_start.elapsed();
-        self.last_logits = logits.clone();
         if profile {
             eprintln!(
                 "bitinf profile: layers={} ple={:.2}ms hc={:.2}ms mixer={:.2}ms gdn={:.2}ms attn={:.2}ms moe={:.2}ms output={:.2}ms total={:.2}ms",
