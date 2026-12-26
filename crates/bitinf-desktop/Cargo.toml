@@ -1,0 +1,27 @@
+[package]
+name = "bitinf-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native WebView desktop shell for the BitInf Web UI (wry + tao; browser fallback)"
+
+[features]
+default = ["native"]
+# The system-WebView stack. `--no-default-features` keeps --check/--help and
+# browser fallback usable without building wry/tao.
+native = ["dep:wry", "dep:tao"]
+
+[dependencies]
+bitinf-serve = { path = "../bitinf-serve" }
+axum.workspace = true
+clap.workspace = true
+tokio.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+# wry 0.58's own examples use tao 0.38.
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", optional = true }
+
+[[bin]]
+name = "bitinf-desktop"
+path = "src/main.rs"
