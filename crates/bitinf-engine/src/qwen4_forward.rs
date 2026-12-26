@@ -2641,6 +2641,16 @@ impl Drop for GdnMixer {
     }
 }
 
+/// Per-token stage timings inside a GDN step (after the input projections and
+/// before `out_proj`), summed over tokens by `GdnMixer::forward_batch`.
+#[derive(Default)]
+struct GdnTokenStageTimings {
+    conv_ms: f64,
+    gates_ms: f64,
+    recurrence_ms: f64,
+    norm_ms: f64,
+}
+
 impl GdnMixer {
     /// Construct from validated config and weights, with zero state and history.
     pub fn new(config: GdnConfig, weights: GdnWeights) -> Result<Self, Qwen4ForwardError> {
@@ -3043,12 +3053,6 @@ impl GdnMixer {
                 ),
             });
         }
-        let qk_dim = config.qk_dim().unwrap_or(0);
-        let value_dim = config.value_dim().unwrap_or(0);
-        let conv_channels = config.conv_channels().unwrap_or(0);
-        let state_size = config.state_size;
-        let conv_kernel = config.conv_kernel;
-        let history_rows = conv_kernel.saturating_sub(1);
         let profile_gdn = std::env::var_os("BITINF_GDN_PROFILE").is_some();
         let gdn_start = std::time::Instant::now();
 
@@ -3081,6 +3085,83 @@ impl GdnMixer {
         } else {
             qkv_elapsed_ms
         };
+        let z_start = std::time::Instant::now();
+        let z_paired_was_some = z_paired.is_some();
+        let z = if let Some(out) = z_paired.take() {
+            out
+        } else {
+            self.z.forward(projection_input)?
+        };
+        let z_ms = if z_paired_was_some {
+            0.0
+        } else {
+            z_start.elapsed().as_secs_f64() * 1000.0
+        };
+        let alpha_start = std::time::Instant::now();
+        let alpha = self.alpha.forward(projection_input)?;
+        let alpha_ms = alpha_start.elapsed().as_secs_f64() * 1000.0;
+        let beta_start = std::time::Instant::now();
+        let beta_raw = self.beta.forward(projection_input)?;
+        let beta_ms = beta_start.elapsed().as_secs_f64() * 1000.0;
+        let (normalized, stages) =
+            self.gdn_pre_out_proj(&qkv_projected, &z, &alpha, &beta_raw, "GdnMixer::forward")?;
+        let out_start = std::time::Instant::now();
+        let output = self.out_proj.forward(&normalized)?;
+        let out_ms = out_start.elapsed().as_secs_f64() * 1000.0;
+        if profile_gdn {
+            if qkv_z_ms > 0.0 {
+                eprintln!(
+                    "bitinf: gdn qkv={:.3}ms z={:.3}ms qkv_z={:.3}ms alpha={:.3}ms beta={:.3}ms conv={:.3}ms gates={:.3}ms recurrence={:.3}ms norm={:.3}ms out={:.3}ms total={:.3}ms",
+                    qkv_ms,
+                    z_ms,
+                    qkv_z_ms,
+                    alpha_ms,
+                    beta_ms,
+                    stages.conv_ms,
+                    stages.gates_ms,
+                    stages.recurrence_ms,
+                    stages.norm_ms,
+                    out_ms,
+                    gdn_start.elapsed().as_secs_f64() * 1000.0
+                );
+            } else {
+                eprintln!(
+                    "bitinf: gdn qkv={:.3}ms z={:.3}ms alpha={:.3}ms beta={:.3}ms conv={:.3}ms gates={:.3}ms recurrence={:.3}ms norm={:.3}ms out={:.3}ms total={:.3}ms",
+                    qkv_ms,
+                    z_ms,
+                    alpha_ms,
+                    beta_ms,
+                    stages.conv_ms,
+                    stages.gates_ms,
+                    stages.recurrence_ms,
+                    stages.norm_ms,
+                    out_ms,
+                    gdn_start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        Ok(output)
+    }
+
+    /// Per-token body shared by [`Self::forward`] and [`Self::forward_batch`]:
+    /// convolution + SiLU + L2 norm, gates, the recurrent state update (with
+    /// the GPU state-resident path) and the gated RMSNorm + optional FWHT-128
+    /// rotation. Returns the `out_proj` input plus per-stage timings.
+    fn gdn_pre_out_proj(
+        &mut self,
+        qkv_projected: &[f32],
+        z: &[f32],
+        alpha: &[f32],
+        beta_raw: &[f32],
+        operation: &'static str,
+    ) -> Result<(Vec<f32>, GdnTokenStageTimings), Qwen4ForwardError> {
+        let config = self.config;
+        let qk_dim = config.qk_dim().unwrap_or(0);
+        let value_dim = config.value_dim().unwrap_or(0);
+        let conv_channels = config.conv_channels().unwrap_or(0);
+        let state_size = config.state_size;
+        let conv_kernel = config.conv_kernel;
+        let history_rows = conv_kernel.saturating_sub(1);
         let conv_start = std::time::Instant::now();
         let mut mixed = vec![0.0f32; conv_channels];
         for channel in 0..conv_channels {
@@ -3123,24 +3204,6 @@ impl GdnMixer {
         let (k_values, v_values) = rest.split_at(qk_dim);
         debug_assert_eq!(v_values.len(), value_dim);
 
-        let z_start = std::time::Instant::now();
-        let z_paired_was_some = z_paired.is_some();
-        let z = if let Some(out) = z_paired.take() {
-            out
-        } else {
-            self.z.forward(projection_input)?
-        };
-        let z_ms = if z_paired_was_some {
-            0.0
-        } else {
-            z_start.elapsed().as_secs_f64() * 1000.0
-        };
-        let alpha_start = std::time::Instant::now();
-        let alpha = self.alpha.forward(projection_input)?;
-        let alpha_ms = alpha_start.elapsed().as_secs_f64() * 1000.0;
-        let beta_start = std::time::Instant::now();
-        let beta_raw = self.beta.forward(projection_input)?;
-        let beta_ms = beta_start.elapsed().as_secs_f64() * 1000.0;
         let gates_start = std::time::Instant::now();
         let mut gates = vec![0.0f32; config.value_heads];
         let mut betas = vec![0.0f32; config.value_heads];
@@ -3344,45 +3407,185 @@ impl GdnMixer {
             }
         }
         if config.rotated_dense_weights {
-            fwht128_in_place(&mut normalized, "GdnMixer::forward")?;
+            fwht128_in_place(&mut normalized, operation)?;
         }
         let norm_ms = norm_start.elapsed().as_secs_f64() * 1000.0;
-        let out_start = std::time::Instant::now();
-        let output = self.out_proj.forward(&normalized)?;
-        let out_ms = out_start.elapsed().as_secs_f64() * 1000.0;
-        if profile_gdn {
-            if qkv_z_ms > 0.0 {
-                eprintln!(
-                    "bitinf: gdn qkv={:.3}ms z={:.3}ms qkv_z={:.3}ms alpha={:.3}ms beta={:.3}ms conv={:.3}ms gates={:.3}ms recurrence={:.3}ms norm={:.3}ms out={:.3}ms total={:.3}ms",
-                    qkv_ms,
-                    z_ms,
-                    qkv_z_ms,
-                    alpha_ms,
-                    beta_ms,
-                    conv_ms,
-                    gates_ms,
-                    recurrence_ms,
-                    norm_ms,
-                    out_ms,
-                    gdn_start.elapsed().as_secs_f64() * 1000.0
-                );
-            } else {
-                eprintln!(
-                    "bitinf: gdn qkv={:.3}ms z={:.3}ms alpha={:.3}ms beta={:.3}ms conv={:.3}ms gates={:.3}ms recurrence={:.3}ms norm={:.3}ms out={:.3}ms total={:.3}ms",
-                    qkv_ms,
-                    z_ms,
-                    alpha_ms,
-                    beta_ms,
-                    conv_ms,
-                    gates_ms,
-                    recurrence_ms,
-                    norm_ms,
-                    out_ms,
-                    gdn_start.elapsed().as_secs_f64() * 1000.0
-                );
+        Ok((
+            normalized,
+            GdnTokenStageTimings {
+                conv_ms,
+                gates_ms,
+                recurrence_ms,
+                norm_ms,
+            },
+        ))
+    }
+
+    /// Batched prefill for this GDN layer. `inputs[t]` is the mixer input of
+    /// token `t` (`config.hidden_size` floats) and the output at index `t` is
+    /// that token's projected mixer output. Tokens are consumed strictly in
+    /// order: convolution history and the recurrent state (CPU or GPU-resident)
+    /// advance one token at a time with the same math as [`Self::forward`].
+    ///
+    /// `qkv`, `z`, `alpha`, `beta` and `out_proj` run as one multi-token GPU
+    /// GEMV each. If any input projection is unavailable (no GPU, unsupported
+    /// shape, device error) the whole call falls back to `forward` per token
+    /// before touching state. If only `out_proj` is unavailable after the
+    /// recurrence ran, each token's `out_proj.forward` is used instead.
+    ///
+    /// With `BITINF_GDN_PROFILE` set a successful batched call prints one
+    /// `bitinf: gdn_batch tokens=T qkv=..ms z=..ms alpha=..ms beta=..ms
+    /// conv=..ms gates=..ms recurrence=..ms norm=..ms out=..ms total=..ms`
+    /// line (projection/out are the batched call timings; conv/gates/
+    /// recurrence/norm are sums over the T tokens). Fallback calls print the
+    /// usual per-token `bitinf: gdn ...` lines from `forward`.
+    pub fn forward_batch(
+        &mut self,
+        inputs: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
+        let config = self.config;
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (token, input) in inputs.iter().enumerate() {
+            if input.len() != config.hidden_size {
+                return Err(Qwen4ForwardError::InvalidConfig {
+                    operation: "GdnMixer::forward_batch",
+                    message: format!(
+                        "input {token} has {} elements, expected {}",
+                        input.len(),
+                        config.hidden_size
+                    ),
+                });
             }
         }
-        Ok(output)
+        let profile_gdn = std::env::var_os("BITINF_GDN_PROFILE").is_some();
+        let gdn_start = std::time::Instant::now();
+        let tokens = inputs.len();
+        let fallback = |mixer: &mut Self, inputs: &[Vec<f32>]| {
+            inputs
+                .iter()
+                .map(|input| mixer.forward(input))
+                .collect::<Result<Vec<Vec<f32>>, Qwen4ForwardError>>()
+        };
+        let projection_inputs: Vec<Vec<f32>> = if config.rotated_dense_weights {
+            let mut rotated_inputs = Vec::with_capacity(tokens);
+            for input in inputs {
+                let mut rotated = input.clone();
+                fwht128_in_place(&mut rotated, "GdnMixer::forward_batch")?;
+                rotated_inputs.push(rotated);
+            }
+            rotated_inputs
+        } else {
+            inputs.to_vec()
+        };
+        let batch_width_ok = |batch: &[Vec<f32>], width: usize| {
+            batch.len() == tokens && batch.iter().all(|row| row.len() == width)
+        };
+        let qkv_width = config.conv_channels().unwrap_or(0);
+        let z_width = config.value_dim().unwrap_or(0);
+        let alpha_width = config.value_heads;
+
+        let qkv_start = std::time::Instant::now();
+        let qkv_batch = self.qkv.gpu_forward_dense_multi(&projection_inputs);
+        let Some(qkv_batch) = qkv_batch else {
+            return fallback(self, inputs);
+        };
+        let qkv_ms = qkv_start.elapsed().as_secs_f64() * 1000.0;
+        if !batch_width_ok(&qkv_batch, qkv_width) {
+            return fallback(self, inputs);
+        }
+
+        let z_start = std::time::Instant::now();
+        let z_batch = self.z.gpu_forward_dense_multi(&projection_inputs);
+        let Some(z_batch) = z_batch else {
+            return fallback(self, inputs);
+        };
+        let z_ms = z_start.elapsed().as_secs_f64() * 1000.0;
+        if !batch_width_ok(&z_batch, z_width) {
+            return fallback(self, inputs);
+        }
+
+        let alpha_start = std::time::Instant::now();
+        let alpha_batch = match self.alpha.gpu_forward_dense_multi(&projection_inputs) {
+            Some(batch) if batch_width_ok(&batch, alpha_width) => batch,
+            _ => {
+                let mut rows = Vec::with_capacity(tokens);
+                for input in &projection_inputs {
+                    rows.push(self.alpha.forward(input)?);
+                }
+                rows
+            }
+        };
+        let alpha_ms = alpha_start.elapsed().as_secs_f64() * 1000.0;
+
+        let beta_start = std::time::Instant::now();
+        let beta_batch = match self.beta.gpu_forward_dense_multi(&projection_inputs) {
+            Some(batch) if batch_width_ok(&batch, alpha_width) => batch,
+            _ => {
+                let mut rows = Vec::with_capacity(tokens);
+                for input in &projection_inputs {
+                    rows.push(self.beta.forward(input)?);
+                }
+                rows
+            }
+        };
+        let beta_ms = beta_start.elapsed().as_secs_f64() * 1000.0;
+
+        let mut conv_ms = 0.0f64;
+        let mut gates_ms = 0.0f64;
+        let mut recurrence_ms = 0.0f64;
+        let mut norm_ms = 0.0f64;
+        let mut normalized_inputs = Vec::with_capacity(tokens);
+        for token in 0..tokens {
+            let (normalized, stages) = self.gdn_pre_out_proj(
+                &qkv_batch[token],
+                &z_batch[token],
+                &alpha_batch[token],
+                &beta_batch[token],
+                "GdnMixer::forward_batch",
+            )?;
+            conv_ms += stages.conv_ms;
+            gates_ms += stages.gates_ms;
+            recurrence_ms += stages.recurrence_ms;
+            norm_ms += stages.norm_ms;
+            normalized_inputs.push(normalized);
+        }
+
+        let out_start = std::time::Instant::now();
+        let batched_out = self
+            .out_proj
+            .gpu_forward_dense_multi(&normalized_inputs)
+            .filter(|out| batch_width_ok(out, config.hidden_size));
+        let outputs = match batched_out {
+            Some(out) => out,
+            None => {
+                let mut outputs = Vec::with_capacity(tokens);
+                for normalized in &normalized_inputs {
+                    outputs.push(self.out_proj.forward(normalized)?);
+                }
+                outputs
+            }
+        };
+        let out_ms = out_start.elapsed().as_secs_f64() * 1000.0;
+
+        if profile_gdn {
+            eprintln!(
+                "bitinf: gdn_batch tokens={} qkv={:.3}ms z={:.3}ms alpha={:.3}ms beta={:.3}ms conv={:.3}ms gates={:.3}ms recurrence={:.3}ms norm={:.3}ms out={:.3}ms total={:.3}ms",
+                tokens,
+                qkv_ms,
+                z_ms,
+                alpha_ms,
+                beta_ms,
+                conv_ms,
+                gates_ms,
+                recurrence_ms,
+                norm_ms,
+                out_ms,
+                gdn_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(outputs)
     }
 }
 
@@ -6838,6 +7041,17 @@ mod tests {
         }
     }
 
+    fn assert_slices_close(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            let difference = (actual - expected).abs();
+            assert!(
+                difference <= tolerance,
+                "{label}[{index}]: got {actual}, expected {expected}, difference {difference}"
+            );
+        }
+    }
+
     fn silu_f64(value: f64) -> f64 {
         value / (1.0 + (-value).exp())
     }
@@ -7148,6 +7362,68 @@ mod tests {
             5e-5,
             "GDN grouped out2 vs f64 reference",
         );
+    }
+
+    #[test]
+    fn gdn_forward_batch_matches_per_token_forward() {
+        let bytes = gdn_model_bytes(true);
+        let file = TempFile::new("gdn-batch", &bytes);
+        let model = Model::open(ModelConfig::new(&file.path)).expect("open GDN synthetic model");
+        let mut sequential = GdnMixer::from_model(&model, 0).expect("load GDN mixer");
+        let mut batched = sequential.clone();
+
+        assert!(batched
+            .forward_batch(&[])
+            .expect("empty GDN batch")
+            .is_empty());
+        assert_eq!(batched.state(), sequential.state());
+        assert_eq!(batched.conv_history(), sequential.conv_history());
+
+        let inputs: Vec<Vec<f32>> = vec![
+            vec![0.5, -0.25, 0.75, 0.1],
+            vec![0.1, 0.2, -0.3, 0.4],
+            vec![-0.6, 0.15, 0.5, -0.2],
+            vec![0.3, -0.45, 0.25, 0.6],
+        ];
+        let expected: Vec<Vec<f32>> = inputs
+            .iter()
+            .map(|input| sequential.forward(input).expect("sequential GDN step"))
+            .collect();
+        let actual = batched.forward_batch(&inputs).expect("batched GDN prefill");
+        assert_eq!(actual.len(), inputs.len());
+        for (token, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_slices_close(actual, expected, 1e-5, &format!("GDN batch token {token}"));
+        }
+        assert_slices_close(batched.state(), sequential.state(), 1e-5, "GDN batch state");
+        assert_slices_close(
+            batched.conv_history(),
+            sequential.conv_history(),
+            1e-5,
+            "GDN batch conv history",
+        );
+
+        // The carried state must behave like the sequential path on the next call.
+        let follow_up = vec![0.2f32, -0.1, 0.35, -0.5];
+        let expected_follow_up = sequential
+            .forward(&follow_up)
+            .expect("sequential follow-up");
+        let actual_follow_up = batched.forward(&follow_up).expect("batched follow-up");
+        assert_slices_close(
+            &actual_follow_up,
+            &expected_follow_up,
+            1e-5,
+            "GDN batch follow-up",
+        );
+
+        // A wrong per-token width is rejected and leaves the state untouched.
+        let before = batched.state().to_vec();
+        match batched.forward_batch(&[vec![0.5, -0.25, 0.75, 0.1], vec![0.0; 3]]) {
+            Err(Qwen4ForwardError::InvalidConfig { operation, .. }) => {
+                assert_eq!(operation, "GdnMixer::forward_batch");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        assert_eq!(batched.state(), before.as_slice());
     }
 
     #[test]
@@ -8126,6 +8402,24 @@ mod tests {
             assert!(
                 (rotated_value - plain_value).abs() <= 5e-4,
                 "rotated vs plain step 2 [{index}]: {rotated_value} vs {plain_value}"
+            );
+        }
+
+        let mut rotated_batch = GdnMixer::from_model_rotation_aware(&rotated_model, 0)
+            .expect("load rotation-aware GDN-128 for batch");
+        let batched = rotated_batch
+            .forward_batch(&[input.clone(), input])
+            .expect("rotated GDN-128 batch");
+        let expected = [rotated1, rotated2];
+        assert_eq!(batched.len(), expected.len());
+        for (token, (batched_value, sequential_value)) in
+            batched.iter().zip(expected.iter()).enumerate()
+        {
+            assert_slices_close(
+                batched_value,
+                sequential_value,
+                5e-4,
+                &format!("rotated GDN-128 batch token {token}"),
             );
         }
     }

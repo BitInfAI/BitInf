@@ -3232,6 +3232,27 @@ impl Qwen4Engine {
             .map(|value| !matches!(value.trim(), "0" | "false" | "False" | "off" | "OFF"))
             .unwrap_or(false);
         let total = prompt_tokens.len();
+        // Layer-major × T prefill (A1). Only entered for a real multi-token
+        // text batch when the flag is on, every M-RoPE position is a text
+        // position (all three streams equal), and no vision projector is
+        // loaded. Every other case, including BITINF_PREFILL_BATCH=0, keeps
+        // the per-token loop below byte-for-byte unchanged.
+        let layer_major = prefill_batch
+            && total > 1
+            && self.vision.is_none()
+            && positions.iter().all(Qwen4Position3D::is_text);
+        if layer_major {
+            return match self.prefill_layer_major(prompt_tokens, start_pos, positions) {
+                Ok(logits) => Ok(logits),
+                Err(error) => {
+                    // Mirrors forward_token_with_embedding: a failure after the
+                    // batched path has begun mutating layer state poisons the
+                    // engine until reset_cache().
+                    self.poisoned = Some(error.to_string());
+                    Err(error)
+                }
+            };
+        }
         for (offset, (&token_id, &position)) in
             prompt_tokens.iter().zip(positions.iter()).enumerate()
         {
@@ -4324,6 +4345,272 @@ impl Qwen4Engine {
         if !is_image && self.ple_context_len > 0 {
             self.context_tokens.remove(0);
             self.context_tokens.push(token_i64);
+        }
+        Ok(logits)
+    }
+
+    /// Layer-major × T text prefill used by [`Qwen4Engine::prefill_at`] when
+    /// `BITINF_PREFILL_BATCH` is truthy and the batch is pure text.
+    ///
+    /// The caller has already run the same entry validation as `prefill_at`:
+    /// token ids and M-RoPE positions are valid, the cache lengths and position
+    /// count match `start_pos`, and `start_pos + T <= context_length`.
+    ///
+    /// Preconditions: `prompt_tokens.len() > 1`, every position satisfies
+    /// `Qwen4Position3D::is_text()`, and no vision projector is loaded. Under
+    /// those preconditions the sequential semantics of
+    /// [`Self::forward_token_inner_with_embedding`] carry over unchanged:
+    ///
+    /// * PLE row hashes are computed from a simulated `context_tokens` window
+    ///   that advances once per token, so token `t` hashes exactly the same
+    ///   n-gram context the sequential loop would give it.
+    /// * Per layer, token `t`'s PLE block, gated-residual reads/writes, mixer
+    ///   and MoE calls touch only token `t`'s activations. The stateful pieces
+    ///   (PLE block history, GDN conv/recurrent state, attention KV cache) are
+    ///   still fed tokens in ascending order `0..T`, which is the only order in
+    ///   which they consume state, so each layer's KV rows land in the same
+    ///   order as the sequential path. GDN layers go through
+    ///   `GdnMixer::forward_batch`, which either batches the input projections
+    ///   or falls back to per-token `forward`; attention stays per token.
+    /// * `last_trunk_streams` and `last_logits` reflect the last token only.
+    ///
+    /// `BITINF_PROFILE` prints one line per token with the sequential format.
+    /// Since timings are accumulated per token inside the layer-major loops,
+    /// the `total=` field is the sum of the tracked phases for that token
+    /// (plus `output` for the last token) rather than a wall-clock span; the
+    /// `layers=` field is the layer count.
+    fn prefill_layer_major(
+        &mut self,
+        prompt_tokens: &[usize],
+        start_pos: usize,
+        positions: &[Qwen4Position3D],
+    ) -> Result<Vec<f32>, Qwen4ForwardError> {
+        let token_count = prompt_tokens.len();
+        let hidden_size = self.config.hidden_size;
+
+        // 1. Embeddings: residual[t] = num_streams copies of embedding.row(token).
+        let mut residuals: Vec<Vec<f32>> = Vec::with_capacity(token_count);
+        for &token_id in prompt_tokens {
+            let embedded = self.embedding.row(token_id)?;
+            let mut residual = Vec::with_capacity(self.config.num_streams * hidden_size);
+            for _ in 0..self.config.num_streams {
+                residual.extend_from_slice(&embedded);
+            }
+            residuals.push(residual);
+        }
+
+        // 2. PLE embeddings per token, with the context window the sequential
+        //    path would have at that token's turn.
+        let mut token_i64s: Vec<i64> = Vec::with_capacity(token_count);
+        for &token_id in prompt_tokens {
+            token_i64s.push(i64::try_from(token_id).map_err(|_| {
+                Qwen4ForwardError::InvalidConfig {
+                    operation: "Qwen4Engine::prefill_at",
+                    message: format!("token id {token_id} does not fit i64"),
+                }
+            })?);
+        }
+        let mut context_tokens = self.context_tokens.clone();
+        let mut ple_embeddings: Vec<Vec<Vec<f32>>> = Vec::with_capacity(token_count);
+        if self.ple_runtimes.is_empty() {
+            ple_embeddings.resize_with(token_count, Vec::new);
+            if self.ple_context_len > 0 {
+                for &token in &token_i64s {
+                    context_tokens.remove(0);
+                    context_tokens.push(token);
+                }
+            }
+        } else {
+            let table = self
+                .ple_table
+                .as_ref()
+                .ok_or_else(|| Qwen4ForwardError::InvalidState {
+                    message: "PLE runtimes exist without a PLE table".to_string(),
+                })?;
+            for &token in &token_i64s {
+                let mut per_token = Vec::with_capacity(self.ple_runtimes.len());
+                for runtime in &self.ple_runtimes {
+                    let rows = runtime.hash.rows(&[token], &context_tokens)?;
+                    per_token.push(table.gather(&rows)?);
+                }
+                ple_embeddings.push(per_token);
+                if self.ple_context_len > 0 {
+                    context_tokens.remove(0);
+                    context_tokens.push(token);
+                }
+            }
+        }
+
+        let profile = std::env::var_os("BITINF_PROFILE").is_some();
+        let mut profile_ple = vec![std::time::Duration::ZERO; token_count];
+        let mut profile_hc = vec![std::time::Duration::ZERO; token_count];
+        let mut profile_mixer = vec![std::time::Duration::ZERO; token_count];
+        let mut profile_gdn = vec![std::time::Duration::ZERO; token_count];
+        let mut profile_attn = vec![std::time::Duration::ZERO; token_count];
+        let mut profile_moe = vec![std::time::Duration::ZERO; token_count];
+
+        // 3. Layer-major loop; within each layer the tokens stay in order.
+        let layer_count = self.layers.len();
+        for layer_index in 0..layer_count {
+            let layer_label = runtime_layer_label(&self.layers[layer_index].kind);
+
+            // 3a. PLE block for every token (state advances in token order).
+            if let Some(ple_index) = self.layers[layer_index].ple_layer {
+                for t in 0..token_count {
+                    let ple_start = std::time::Instant::now();
+                    let runtime = &mut self.ple_runtimes[ple_index];
+                    let updated = runtime.block.forward(
+                        &ple_embeddings[t][ple_index],
+                        &residuals[t],
+                        &mut runtime.state,
+                    )?;
+                    residuals[t] = updated;
+                    profile_ple[t] += ple_start.elapsed();
+                }
+            }
+
+            // 3b. hc_attn.read for every token.
+            let mut attn_mixed: Vec<Vec<f32>> = Vec::with_capacity(token_count);
+            let mut attn_inject: Vec<Vec<f32>> = Vec::with_capacity(token_count);
+            for t in 0..token_count {
+                let hc_start = std::time::Instant::now();
+                let read = self.layers[layer_index].hc_attn.read(&residuals[t])?;
+                let inject = read.inject.ok_or_else(|| Qwen4ForwardError::InvalidState {
+                    message: format!("layer {layer_label:?} hc_attn has no injection"),
+                })?;
+                attn_mixed.push(read.mixed);
+                attn_inject.push(inject);
+                profile_hc[t] += hc_start.elapsed();
+            }
+
+            // 3c. Mixer for every token in token order. GDN consumes its T
+            //     inputs through `GdnMixer::forward_batch` (which advances conv
+            //     history and recurrent state strictly in token order and
+            //     itself falls back to per-token `forward` when the batched
+            //     projections are unavailable); attention appends one KV row
+            //     per token inside `forward_qwen4_attention`, so the order is
+            //     preserved either way.
+            let mut mixer_outputs: Vec<Vec<f32>> = Vec::with_capacity(token_count);
+            match &mut self.layers[layer_index].kind {
+                Qwen4LayerKind::Gdn(mixer) => {
+                    let mixer_start = std::time::Instant::now();
+                    let outputs = mixer.forward_batch(&attn_mixed)?;
+                    // forward_batch reports one aggregate batch duration, so the
+                    // per-token profile arrays get an equal share; the per-token
+                    // GDN fallback path prints its own lines from `forward`.
+                    let per_token = mixer_start.elapsed() / token_count as u32;
+                    for t in 0..token_count {
+                        profile_gdn[t] += per_token;
+                        profile_mixer[t] += per_token;
+                    }
+                    mixer_outputs = outputs;
+                }
+                Qwen4LayerKind::Attention(weights) => {
+                    for t in 0..token_count {
+                        let mixer_start = std::time::Instant::now();
+                        let attn_start = std::time::Instant::now();
+                        let out = forward_qwen4_attention(
+                            &self.rope,
+                            &self.attention,
+                            weights,
+                            &attn_mixed[t],
+                            start_pos + t,
+                            positions[t],
+                            self.config.mrope_sections.as_deref(),
+                            self.fp16_kv_cache,
+                        )?;
+                        profile_attn[t] += attn_start.elapsed();
+                        profile_mixer[t] += mixer_start.elapsed();
+                        mixer_outputs.push(out);
+                    }
+                }
+            }
+
+            // 3d. hc_attn.write + hc_ffn.read for every token.
+            let mut ffn_mixed: Vec<Vec<f32>> = Vec::with_capacity(token_count);
+            let mut ffn_inject: Vec<Vec<f32>> = Vec::with_capacity(token_count);
+            for t in 0..token_count {
+                let hc_start = std::time::Instant::now();
+                let layer = &self.layers[layer_index];
+                let written =
+                    layer
+                        .hc_attn
+                        .write(&residuals[t], &mixer_outputs[t], &attn_inject[t])?;
+                let read = layer.hc_ffn.read(&written)?;
+                let inject = read.inject.ok_or_else(|| Qwen4ForwardError::InvalidState {
+                    message: format!("layer {layer_label:?} hc_ffn has no injection"),
+                })?;
+                residuals[t] = written;
+                ffn_mixed.push(read.mixed);
+                ffn_inject.push(inject);
+                profile_hc[t] += hc_start.elapsed();
+            }
+
+            // 3e. MoE + hc_ffn.write for every token.
+            for t in 0..token_count {
+                let moe_start = std::time::Instant::now();
+                let layer = &self.layers[layer_index];
+                let moe_output = layer.moe.forward(&ffn_mixed[t])?;
+                profile_moe[t] += moe_start.elapsed();
+                let hc_start = std::time::Instant::now();
+                let written = layer
+                    .hc_ffn
+                    .write(&residuals[t], &moe_output, &ffn_inject[t])?;
+                residuals[t] = written;
+                profile_hc[t] += hc_start.elapsed();
+            }
+        }
+
+        // 4. Final read + output for the last token only.
+        let last = token_count - 1;
+        self.last_trunk_streams = residuals[last].clone();
+        let output_start = std::time::Instant::now();
+        let collapsed = self.final_mixer.read(&residuals[last])?.mixed;
+        let logits = self.output.forward(&collapsed)?;
+        let profile_output = output_start.elapsed();
+        self.last_logits = logits.clone();
+
+        // 5. State bookkeeping equivalent to T sequential forward_token calls.
+        self.position += token_count;
+        self.positions.extend_from_slice(positions);
+        // Text positions are normally produced monotonically (prefill() uses
+        // start_pos..start_pos+T), so max-over-all equals the last token's
+        // position. Taking the maximum over every stream of every position is
+        // the task-specified rule; it only differs from the sequential path's
+        // final value for non-monotonic text M-RoPE positions.
+        let max_position = positions
+            .iter()
+            .map(|p| p.temporal.max(p.height).max(p.width))
+            .max()
+            .unwrap_or(0);
+        self.next_mrope_position = max_position + 1;
+        self.context_tokens = context_tokens;
+
+        if profile {
+            for t in 0..token_count {
+                let token_output = if t == last {
+                    profile_output
+                } else {
+                    std::time::Duration::ZERO
+                };
+                let total = profile_ple[t]
+                    + profile_hc[t]
+                    + profile_mixer[t]
+                    + profile_moe[t]
+                    + token_output;
+                eprintln!(
+                    "bitinf profile: layers={} ple={:.2}ms hc={:.2}ms mixer={:.2}ms gdn={:.2}ms attn={:.2}ms moe={:.2}ms output={:.2}ms total={:.2}ms",
+                    layer_count,
+                    profile_ple[t].as_secs_f64() * 1000.0,
+                    profile_hc[t].as_secs_f64() * 1000.0,
+                    profile_mixer[t].as_secs_f64() * 1000.0,
+                    profile_gdn[t].as_secs_f64() * 1000.0,
+                    profile_attn[t].as_secs_f64() * 1000.0,
+                    profile_moe[t].as_secs_f64() * 1000.0,
+                    token_output.as_secs_f64() * 1000.0,
+                    total.as_secs_f64() * 1000.0,
+                );
+            }
         }
         Ok(logits)
     }
