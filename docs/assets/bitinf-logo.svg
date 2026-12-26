@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="BitInf logo">
+  <rect width="256" height="256" rx="56" fill="#0D0D0D"/>
+  <path d="M86 70h58c26 0 41 11 41 32 0 13-7 23-20 28 16 4 25 15 25 32 0 24-18 37-47 37H86V70zm29 25v28h26c11 0 17-5 17-14s-6-14-17-14h-26zm0 51v29h29c13 0 20-5 20-15s-7-14-20-14h-29z" fill="#FFFFFF"/>
+  <circle cx="190" cy="91" r="9" fill="#10A37F"/>
+  <circle cx="190" cy="164" r="6" fill="#10A37F" opacity=".55"/>
+</svg>
