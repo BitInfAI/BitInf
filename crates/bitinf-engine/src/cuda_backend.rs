@@ -108,6 +108,10 @@ pub const CUDA_KERNEL_NAMES: &[&str] = &[
     "bi_hc_read_up",
     "bi_moe_shared_act",
     "bi_moe_combine",
+    "bi_moe_topk_device",
+    "bi_moe_combine_device",
+    "bi_expert_gate_up_batch_indexed",
+    "bi_expert_down_batch_indexed",
 ];
 
 /// C ABI symbols exported by the compiled CUDA launcher library and resolved
@@ -141,6 +145,8 @@ pub const CUDA_LAUNCHER_SYMBOLS: &[&str] = &[
     "bi_cuda_hc_read_f32",
     "bi_cuda_moe_route_device",
     "bi_cuda_moe_step_device",
+    "bi_cuda_moe_topk_device",
+    "bi_cuda_moe_step_device_indirect",
 ];
 
 /// Maximum number of routed experts one device-chain MoE step can combine.
@@ -157,6 +163,26 @@ pub struct MoeExpertGeometry {
     pub block_bytes: usize,
     /// Elements per quantized block.
     pub block_elements: usize,
+}
+
+/// Largest router-row count the device top-k kernel supports (dynamic shared
+/// memory budget in `cuda/kernels.cu`, `BI_MOE_MAX_ROUTER_EXPERTS`).
+pub const MOE_INDIRECT_MAX_ROUTER_EXPERTS: usize = 8192;
+
+/// Device buffers used by the indirect (device top-k) MoE step in addition to
+/// [`MoeStepBuffers`]. `handle_table_handle` holds the per-layer handle table
+/// `gate[n] | up[n] | down[n]` of `u64` handles, maintained by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeIndirectBuffers {
+    /// `[top_k]` i32 selected expert ids written by the device top-k kernel.
+    pub ids_handle: u64,
+    /// `[top_k]` f32 final route weights written by the device top-k kernel.
+    pub weights_handle: u64,
+    /// One u32 status word: 0 ok, 1 selected expert has no resident handle,
+    /// 2 non-finite router logits.
+    pub status_handle: u64,
+    /// `[3 * router_rows]` u64 per-layer expert handle table.
+    pub handle_table_handle: u64,
 }
 
 /// Device buffers used by the chained routed/shared MoE step. All of them are
@@ -500,6 +526,64 @@ type MoeStepDeviceFn = unsafe extern "C" fn(
 ) -> c_int;
 
 #[cfg(any(unix, windows))]
+type MoeTopkDeviceFn = unsafe extern "C" fn(
+    u64,
+    c_int,
+    c_int,
+    c_int,
+    f32,
+    u64,
+    *mut c_int,
+    *mut f32,
+    *mut u32,
+    *mut c_char,
+    usize,
+) -> c_int;
+
+#[cfg(any(unix, windows))]
+type MoeStepDeviceIndirectFn = unsafe extern "C" fn(
+    *const f32,
+    u64,
+    u64,
+    c_int,
+    u64,
+    u64,
+    c_int,
+    u64,
+    u64,
+    c_int,
+    c_int,
+    f32,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    u64,
+    c_int,
+    f32,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    *mut f32,
+    *mut c_int,
+    *mut f32,
+    *mut u32,
+    *mut c_char,
+    usize,
+) -> c_int;
+
+#[cfg(any(unix, windows))]
 #[derive(Clone, Copy)]
 struct CudaLaunchFns {
     load_module: unsafe extern "C" fn(*const c_void, *mut c_char, usize) -> c_int,
@@ -735,6 +819,8 @@ struct CudaLaunchFns {
         usize,
     ) -> c_int,
     moe_step_device: MoeStepDeviceFn,
+    moe_topk_device: MoeTopkDeviceFn,
+    moe_step_device_indirect: MoeStepDeviceIndirectFn,
     softmax_f32: unsafe extern "C" fn(*const f32, *mut f32, c_int, *mut c_char, usize) -> c_int,
     attention_f32: unsafe extern "C" fn(
         *const f32,
@@ -954,6 +1040,8 @@ impl CudaDynamicRuntime {
                 hc_read_f32: library.symbol("bi_cuda_hc_read_f32")?,
                 moe_route_device: library.symbol("bi_cuda_moe_route_device")?,
                 moe_step_device: library.symbol("bi_cuda_moe_step_device")?,
+                moe_topk_device: library.symbol("bi_cuda_moe_topk_device")?,
+                moe_step_device_indirect: library.symbol("bi_cuda_moe_step_device_indirect")?,
             }
         })
     }
@@ -2306,6 +2394,278 @@ impl CudaDynamicRuntime {
         Ok(())
     }
 
+    /// Device top-k + weight kernel over `logits_handle` with the per-layer
+    /// handle table (`gate[n] | up[n] | down[n]` u64). Returns the status word
+    /// (0 ok, 1 missing resident handle, 2 non-finite logits).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_topk_device(
+        &self,
+        logits_handle: u64,
+        num_experts: usize,
+        top_k: usize,
+        normalize_top_k_weights: bool,
+        expert_weight_scale: f32,
+        handle_table_handle: u64,
+        ids_out: &mut [i32],
+        weights_out: &mut [f32],
+    ) -> Result<u32, CudaError> {
+        const OP: &str = "moe_topk_device";
+        if logits_handle == 0 || handle_table_handle == 0 {
+            return Err(CudaError::shape(
+                OP,
+                "device handles must be nonzero".to_string(),
+            ));
+        }
+        if top_k == 0
+            || top_k > MOE_DEVICE_MAX_TOP_K
+            || num_experts == 0
+            || num_experts > MOE_INDIRECT_MAX_ROUTER_EXPERTS
+            || top_k > num_experts
+        {
+            return Err(CudaError::shape(
+                OP,
+                format!("invalid num_experts={num_experts} top_k={top_k}"),
+            ));
+        }
+        if ids_out.len() != top_k || weights_out.len() != top_k {
+            return Err(CudaError::shape(
+                OP,
+                format!(
+                    "ids/weights outputs have {} / {} entries, expected {top_k}",
+                    ids_out.len(),
+                    weights_out.len()
+                ),
+            ));
+        }
+        if !expert_weight_scale.is_finite() {
+            return Err(CudaError::invalid(
+                OP,
+                format!("expert_weight_scale must be finite, got {expert_weight_scale}"),
+            ));
+        }
+        let num_experts_i = c_int::try_from(num_experts)
+            .map_err(|_| CudaError::shape(OP, format!("num_experts {num_experts} exceeds i32")))?;
+        let top_k_i = c_int::try_from(top_k)
+            .map_err(|_| CudaError::shape(OP, format!("top_k {top_k} exceeds i32")))?;
+        let mut status = 0u32;
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.moe_topk_device)(
+                logits_handle,
+                num_experts_i,
+                top_k_i,
+                c_int::from(normalize_top_k_weights),
+                expert_weight_scale,
+                handle_table_handle,
+                ids_out.as_mut_ptr(),
+                weights_out.as_mut_ptr(),
+                &mut status,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(OP, code, &error_buffer));
+        }
+        Ok(status)
+    }
+
+    /// Fully device-resident MoE step: input upload, router/shared quad GEMV,
+    /// device top-k + weights, shared act/down, indexed routed experts from the
+    /// per-layer handle table, combine, then one synchronize and D2H of
+    /// `out`/`ids`/`weights`/status.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_step_device_indirect(
+        &self,
+        input: &[f32],
+        input_handle: u64,
+        router_handle: u64,
+        router_rows: usize,
+        shared_gate_handle: u64,
+        shared_up_handle: u64,
+        shared_rows: usize,
+        proj_handle: u64,
+        top_k: usize,
+        normalize_top_k_weights: bool,
+        expert_weight_scale: f32,
+        hidden: usize,
+        intermediate: usize,
+        gu: MoeExpertGeometry,
+        down: MoeExpertGeometry,
+        shared_down_handle: u64,
+        shared_scale: Option<f32>,
+        indirect: MoeIndirectBuffers,
+        buffers: MoeStepBuffers,
+        out: &mut [f32],
+        ids_out: &mut [i32],
+        weights_out: &mut [f32],
+    ) -> Result<u32, CudaError> {
+        const OP: &str = "moe_step_device_indirect";
+        if hidden == 0 || intermediate == 0 || router_rows == 0 || shared_rows != intermediate {
+            return Err(CudaError::shape(
+                OP,
+                "hidden, intermediate, router_rows must be nonzero and shared_rows must equal intermediate"
+                    .to_string(),
+            ));
+        }
+        if top_k == 0
+            || top_k > MOE_DEVICE_MAX_TOP_K
+            || top_k > router_rows
+            || router_rows > MOE_INDIRECT_MAX_ROUTER_EXPERTS
+        {
+            return Err(CudaError::shape(
+                OP,
+                format!("invalid router_rows={router_rows} top_k={top_k}"),
+            ));
+        }
+        if input.len() != hidden || out.len() != hidden {
+            return Err(CudaError::shape(
+                OP,
+                format!(
+                    "input has {} values and output has {} values, expected {hidden}",
+                    input.len(),
+                    out.len()
+                ),
+            ));
+        }
+        if ids_out.len() != top_k || weights_out.len() != top_k {
+            return Err(CudaError::shape(
+                OP,
+                format!(
+                    "ids/weights outputs have {} / {} entries, expected {top_k}",
+                    ids_out.len(),
+                    weights_out.len()
+                ),
+            ));
+        }
+        if input_handle == 0
+            || router_handle == 0
+            || shared_gate_handle == 0
+            || shared_up_handle == 0
+            || proj_handle == 0
+            || shared_down_handle == 0
+            || indirect.ids_handle == 0
+            || indirect.weights_handle == 0
+            || indirect.status_handle == 0
+            || indirect.handle_table_handle == 0
+            || buffers.intermediate_handle == 0
+            || buffers.expert_out_handle == 0
+            || buffers.shared_act_handle == 0
+            || buffers.shared_out_handle == 0
+            || buffers.combined_handle == 0
+        {
+            return Err(CudaError::shape(
+                OP,
+                "device handles must be nonzero".to_string(),
+            ));
+        }
+        for (name, geometry, width) in [("gate/up", gu, hidden), ("down", down, intermediate)] {
+            if geometry.block_bytes == 0 || geometry.block_elements == 0 {
+                return Err(CudaError::shape(
+                    OP,
+                    format!("{name} block bytes/elements must be nonzero"),
+                ));
+            }
+            if !width.is_multiple_of(geometry.block_elements) {
+                return Err(CudaError::shape(
+                    OP,
+                    format!(
+                        "{name} block elements {} do not divide width {width}",
+                        geometry.block_elements
+                    ),
+                ));
+            }
+        }
+        if !matches!(gu.dtype, 18 | 20 | 21 | 22 | 23 | 42)
+            || !matches!(down.dtype, 18 | 20 | 21 | 22 | 23 | 42)
+        {
+            return Err(CudaError::invalid(
+                OP,
+                "unsupported quantized expert dtype".to_string(),
+            ));
+        }
+        if let Some(scale) = shared_scale {
+            if !scale.is_finite() {
+                return Err(CudaError::invalid(
+                    OP,
+                    format!("shared_scale must be finite, got {scale}"),
+                ));
+            }
+        }
+        if !expert_weight_scale.is_finite() {
+            return Err(CudaError::invalid(
+                OP,
+                format!("expert_weight_scale must be finite, got {expert_weight_scale}"),
+            ));
+        }
+        let to_i32 = |name: &str, value: usize| -> Result<c_int, CudaError> {
+            c_int::try_from(value)
+                .map_err(|_| CudaError::shape(OP, format!("{name} {value} exceeds i32")))
+        };
+        let hidden_i = to_i32("hidden", hidden)?;
+        let intermediate_i = to_i32("intermediate", intermediate)?;
+        let router_rows_i = to_i32("router_rows", router_rows)?;
+        let shared_rows_i = to_i32("shared_rows", shared_rows)?;
+        let top_k_i = to_i32("top_k", top_k)?;
+        let gu_blocks_i = to_i32("gu_blocks_per_row", hidden / gu.block_elements)?;
+        let gu_block_bytes_i = to_i32("gu_block_bytes", gu.block_bytes)?;
+        let gu_block_elements_i = to_i32("gu_block_elements", gu.block_elements)?;
+        let down_blocks_i = to_i32("down_blocks_per_row", intermediate / down.block_elements)?;
+        let down_block_bytes_i = to_i32("down_block_bytes", down.block_bytes)?;
+        let down_block_elements_i = to_i32("down_block_elements", down.block_elements)?;
+        let has_shared_scale = c_int::from(shared_scale.is_some());
+        let shared_scale = shared_scale.unwrap_or(0.0);
+        let mut status = 0u32;
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.moe_step_device_indirect)(
+                input.as_ptr(),
+                input_handle,
+                router_handle,
+                router_rows_i,
+                shared_gate_handle,
+                shared_up_handle,
+                shared_rows_i,
+                proj_handle,
+                indirect.handle_table_handle,
+                top_k_i,
+                c_int::from(normalize_top_k_weights),
+                expert_weight_scale,
+                hidden_i,
+                intermediate_i,
+                gu_blocks_i,
+                gu_block_bytes_i,
+                gu.dtype,
+                gu_block_elements_i,
+                down_blocks_i,
+                down_block_bytes_i,
+                down.dtype,
+                down_block_elements_i,
+                shared_down_handle,
+                has_shared_scale,
+                shared_scale,
+                indirect.ids_handle,
+                indirect.weights_handle,
+                indirect.status_handle,
+                buffers.intermediate_handle,
+                buffers.expert_out_handle,
+                buffers.shared_act_handle,
+                buffers.shared_out_handle,
+                buffers.combined_handle,
+                out.as_mut_ptr(),
+                ids_out.as_mut_ptr(),
+                weights_out.as_mut_ptr(),
+                &mut status,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(OP, code, &error_buffer));
+        }
+        Ok(status)
+    }
+
     fn rms_norm_f32(&self, input: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, CudaError> {
         let n = c_int::try_from(input.len()).map_err(|_| {
             CudaError::shape("rms_norm_f32", format!("n {} exceeds i32", input.len()))
@@ -2554,6 +2914,50 @@ impl CudaDynamicRuntime {
         _out: &mut [f32],
     ) -> Result<(), CudaError> {
         Err(Self::unavailable("moe_step_device"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_topk_device(
+        &self,
+        _logits_handle: u64,
+        _num_experts: usize,
+        _top_k: usize,
+        _normalize_top_k_weights: bool,
+        _expert_weight_scale: f32,
+        _handle_table_handle: u64,
+        _ids_out: &mut [i32],
+        _weights_out: &mut [f32],
+    ) -> Result<u32, CudaError> {
+        Err(Self::unavailable("moe_topk_device"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_step_device_indirect(
+        &self,
+        _input: &[f32],
+        _input_handle: u64,
+        _router_handle: u64,
+        _router_rows: usize,
+        _shared_gate_handle: u64,
+        _shared_up_handle: u64,
+        _shared_rows: usize,
+        _proj_handle: u64,
+        _top_k: usize,
+        _normalize_top_k_weights: bool,
+        _expert_weight_scale: f32,
+        _hidden: usize,
+        _intermediate: usize,
+        _gu: MoeExpertGeometry,
+        _down: MoeExpertGeometry,
+        _shared_down_handle: u64,
+        _shared_scale: Option<f32>,
+        _indirect: MoeIndirectBuffers,
+        _buffers: MoeStepBuffers,
+        _out: &mut [f32],
+        _ids_out: &mut [i32],
+        _weights_out: &mut [f32],
+    ) -> Result<u32, CudaError> {
+        Err(Self::unavailable("moe_step_device_indirect"))
     }
 
     fn rms_norm_f32(
@@ -3317,6 +3721,97 @@ impl CudaBackend {
                 shared_scale,
                 buffers,
                 out,
+            ),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Device top-k + weight kernel over `logits_handle` (diagnostic/test
+    /// entry point; returns status 0 ok / 1 missing resident handle / 2
+    /// non-finite logits).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_device(
+        &self,
+        logits_handle: u64,
+        num_experts: usize,
+        top_k: usize,
+        normalize_top_k_weights: bool,
+        expert_weight_scale: f32,
+        handle_table_handle: u64,
+        ids_out: &mut [i32],
+        weights_out: &mut [f32],
+    ) -> Result<u32, CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.moe_topk_device(
+                logits_handle,
+                num_experts,
+                top_k,
+                normalize_top_k_weights,
+                expert_weight_scale,
+                handle_table_handle,
+                ids_out,
+                weights_out,
+            ),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Fully device-resident single-token MoE step (device top-k + weights,
+    /// indirect expert handles, one synchronize). Returns the status word.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_step_device_indirect(
+        &self,
+        input: &[f32],
+        input_handle: u64,
+        router_handle: u64,
+        router_rows: usize,
+        shared_gate_handle: u64,
+        shared_up_handle: u64,
+        shared_rows: usize,
+        proj_handle: u64,
+        top_k: usize,
+        normalize_top_k_weights: bool,
+        expert_weight_scale: f32,
+        hidden: usize,
+        intermediate: usize,
+        gu: MoeExpertGeometry,
+        down: MoeExpertGeometry,
+        shared_down_handle: u64,
+        shared_scale: Option<f32>,
+        indirect: MoeIndirectBuffers,
+        buffers: MoeStepBuffers,
+        out: &mut [f32],
+        ids_out: &mut [i32],
+        weights_out: &mut [f32],
+    ) -> Result<u32, CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.moe_step_device_indirect(
+                input,
+                input_handle,
+                router_handle,
+                router_rows,
+                shared_gate_handle,
+                shared_up_handle,
+                shared_rows,
+                proj_handle,
+                top_k,
+                normalize_top_k_weights,
+                expert_weight_scale,
+                hidden,
+                intermediate,
+                gu,
+                down,
+                shared_down_handle,
+                shared_scale,
+                indirect,
+                buffers,
+                out,
+                ids_out,
+                weights_out,
             ),
             None => Err(CudaError::Unavailable {
                 detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
@@ -4254,7 +4749,7 @@ mod tests {
                 "missing kernel {name}"
             );
         }
-        assert_eq!(CUDA_KERNEL_NAMES.len(), 22);
+        assert_eq!(CUDA_KERNEL_NAMES.len(), 26);
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_dual"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_quad"));
@@ -4278,8 +4773,14 @@ mod tests {
         assert!(CUDA_KERNEL_SOURCE.contains("bi_hc_read_up"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_moe_shared_act"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_moe_combine"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_moe_topk_device"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_moe_combine_device"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_expert_gate_up_batch_indexed"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_expert_down_batch_indexed"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_route_device"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_step_device"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_topk_device"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_step_device_indirect"));
         for symbol in CUDA_LAUNCHER_SYMBOLS {
             assert!(
                 CUDA_KERNEL_SOURCE.contains(symbol),
@@ -5487,6 +5988,405 @@ mod tests {
             shared_act_h,
             shared_out_h,
             combined_h,
+        ] {
+            let _ = backend.free_raw(handle);
+        }
+        for (gate_h, up_h, down_h) in per_expert {
+            let _ = backend.free_raw(gate_h);
+            let _ = backend.free_raw(up_h);
+            let _ = backend.free_raw(down_h);
+        }
+    }
+
+    /// Host mirror of `Qwen4Moe::route_weights`: `moe_top_k_route` plus the
+    /// normalized (`top-k softmax * scale`) or unnormalized
+    /// (`softmax(all logits)[expert] * scale`) weights.
+    fn host_reference_route(
+        logits: &[f32],
+        top_k: usize,
+        normalize_top_k_weights: bool,
+        expert_weight_scale: f32,
+    ) -> (Vec<usize>, Vec<f32>) {
+        let base = crate::forward::moe_top_k_route(logits, top_k).expect("host route");
+        let weights: Vec<f32> = if normalize_top_k_weights {
+            base.weights
+                .iter()
+                .map(|weight| weight * expert_weight_scale)
+                .collect()
+        } else {
+            let probabilities = crate::forward::softmax(logits).expect("host softmax");
+            base.experts
+                .iter()
+                .map(|&expert| probabilities[expert] * expert_weight_scale)
+                .collect()
+        };
+        (base.experts, weights)
+    }
+
+    /// Device top-k kernel parity with the host `moe_top_k_route` + both
+    /// `route_weights` formulas: descending `total_cmp` order with a
+    /// lower-index tie-break (duplicates, all-equal, ±0.0, and a 600-row
+    /// vector that exercises the strided block loop), normalized and
+    /// unnormalized weights, plus status 1 (missing handle) and status 2
+    /// (non-finite logits). Skips when no CUDA device/launcher/module is
+    /// available.
+    #[test]
+    fn moe_topk_device_matches_host_route_when_cuda_available() {
+        let backend = CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping CUDA MoE top-k parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        let mut lcg_state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_f32 = || {
+            lcg_state = lcg_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((lcg_state >> 40) as u32) as f32 / 16_777_216.0) - 0.5
+        };
+        let mut large = vec![0.0f32; 600];
+        for value in &mut large {
+            *value = (next_f32() * 4.0).round() / 4.0;
+        }
+        let variants: Vec<Vec<f32>> = vec![
+            vec![
+                0.25, -0.5, 0.25, 3.0, -0.5, 2.0, 3.0, 0.0, -0.0, 1.5, 2.0, 0.25,
+            ],
+            vec![1.0; 12],
+            vec![
+                -0.0, 0.0, -0.0, 0.0, 1.0, -1.0, 0.5, 0.5, 0.5, -0.5, -0.5, 0.0,
+            ],
+            large,
+        ];
+        let mut max_weight_diff = 0.0f32;
+        for (variant, logits) in variants.iter().enumerate() {
+            let n = logits.len();
+            let logits_h = gdn_chain_upload(&backend, logits);
+            // Dummy nonzero handles: the top-k kernel only checks for zeros.
+            let table: Vec<u64> = (0..(3 * n)).map(|index| 0x1000 + index as u64).collect();
+            let table_bytes: Vec<u8> = table.iter().flat_map(|value| value.to_le_bytes()).collect();
+            let table_h = backend.upload_raw(&table_bytes).expect("upload table");
+            for &top_k in &[1usize, 4, 12] {
+                for &normalize in &[true, false] {
+                    for &scale in &[1.0f32, 2.5, 0.5] {
+                        let (expected_ids, expected_weights) =
+                            host_reference_route(logits, top_k, normalize, scale);
+                        let mut ids = vec![0i32; top_k];
+                        let mut weights = vec![0.0f32; top_k];
+                        let status = backend
+                            .moe_topk_device(
+                                logits_h,
+                                n,
+                                top_k,
+                                normalize,
+                                scale,
+                                table_h,
+                                &mut ids,
+                                &mut weights,
+                            )
+                            .expect("device top-k");
+                        assert_eq!(
+                            status, 0,
+                            "variant {variant} top_k {top_k} normalize {normalize}"
+                        );
+                        let ids_usize: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+                        assert_eq!(
+                            ids_usize, expected_ids,
+                            "variant {variant} top_k {top_k} normalize {normalize}: tie-break/order differs"
+                        );
+                        for (rank, (actual, expected)) in
+                            weights.iter().zip(&expected_weights).enumerate()
+                        {
+                            let diff = (actual - expected).abs();
+                            max_weight_diff = max_weight_diff.max(diff);
+                            assert!(
+                                diff <= 1e-6,
+                                "variant {variant} top_k {top_k} normalize {normalize} scale {scale} rank {rank}: {actual} vs {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+            // status 1: the top-1 expert has no resident handle.
+            let (top1, _) = host_reference_route(logits, 1, true, 1.0);
+            let mut masked = table.clone();
+            masked[top1[0]] = 0;
+            let masked_bytes: Vec<u8> = masked
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let masked_h = backend
+                .upload_raw(&masked_bytes)
+                .expect("upload masked table");
+            let mut ids = vec![0i32; 4];
+            let mut weights = vec![0.0f32; 4];
+            let status = backend
+                .moe_topk_device(logits_h, n, 4, true, 1.0, masked_h, &mut ids, &mut weights)
+                .expect("device top-k status 1");
+            assert_eq!(status, 1, "missing resident handle must be reported");
+            let _ = backend.free_raw(masked_h);
+            let _ = backend.free_raw(table_h);
+            let _ = backend.free_raw(logits_h);
+        }
+        // status 2: non-finite logits.
+        let nan_logits = vec![0.5f32, f32::NAN, 1.0, -1.0];
+        let nan_h = gdn_chain_upload(&backend, &nan_logits);
+        let table: Vec<u64> = (0..12).map(|index| 0x2000 + index as u64).collect();
+        let table_bytes: Vec<u8> = table.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let table_h = backend.upload_raw(&table_bytes).expect("upload table");
+        let mut ids = vec![0i32; 2];
+        let mut weights = vec![0.0f32; 2];
+        let status = backend
+            .moe_topk_device(nan_h, 4, 2, true, 1.0, table_h, &mut ids, &mut weights)
+            .expect("device top-k status 2");
+        assert_eq!(status, 2, "non-finite logits must be reported");
+        let _ = backend.free_raw(nan_h);
+        let _ = backend.free_raw(table_h);
+        eprintln!("MoE device top-k max |weight diff| vs host = {max_weight_diff:.3e}");
+        assert!(max_weight_diff <= 1e-6);
+    }
+
+    /// Full indirect chain parity: device top-k/weights, indexed routed expert
+    /// kernels through the per-layer handle table, and combine with the device
+    /// weights, against the host reference for both weight formulas, both
+    /// shared-scale modes, and a status-1 missing-handle selection.
+    #[test]
+    fn moe_indirect_step_matches_host_reference_when_cuda_available() {
+        let backend = CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping CUDA MoE indirect parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        const HIDDEN: usize = 128;
+        const INTERMEDIATE: usize = 64;
+        const ROUTER_ROWS: usize = 8;
+        const TOP_K: usize = 3;
+        let router = gdn_chain_lcg(ROUTER_ROWS * HIDDEN, 0x101, 0.25);
+        let shared_gate = gdn_chain_lcg(INTERMEDIATE * HIDDEN, 0x202, 0.25);
+        let shared_up = gdn_chain_lcg(INTERMEDIATE * HIDDEN, 0x303, 0.25);
+        let shared_down = gdn_chain_lcg(HIDDEN * INTERMEDIATE, 0x404, 0.25);
+        let scalar_gate = gdn_chain_lcg(HIDDEN, 0x505, 0.25);
+        let input = gdn_chain_lcg(HIDDEN, 0x707, 1.0);
+        let dtype = DType::Q2_0;
+        let geometry = MoeExpertGeometry {
+            dtype: dtype.ggml_type_id() as i32,
+            block_bytes: dtype.block_bytes(),
+            block_elements: dtype.block_elements(),
+        };
+        let mut per_expert = Vec::with_capacity(ROUTER_ROWS);
+        for expert in 0..ROUTER_ROWS {
+            let gate =
+                synthetic_quant_raw(dtype, INTERMEDIATE, HIDDEN, 0x600 + expert as u64 * 10 + 1);
+            let up =
+                synthetic_quant_raw(dtype, INTERMEDIATE, HIDDEN, 0x600 + expert as u64 * 10 + 2);
+            let down =
+                synthetic_quant_raw(dtype, HIDDEN, INTERMEDIATE, 0x600 + expert as u64 * 10 + 3);
+            per_expert.push((
+                backend.upload_raw(&gate).expect("upload gate expert"),
+                backend.upload_raw(&up).expect("upload up expert"),
+                backend.upload_raw(&down).expect("upload down expert"),
+            ));
+        }
+        let router_h = gdn_chain_upload(&backend, &router);
+        let shared_gate_h = gdn_chain_upload(&backend, &shared_gate);
+        let shared_up_h = gdn_chain_upload(&backend, &shared_up);
+        let shared_down_h = gdn_chain_upload(&backend, &shared_down);
+        let input_h = gdn_chain_upload(&backend, &vec![0.0f32; HIDDEN]);
+        let proj_h = gdn_chain_upload(&backend, &vec![0.0f32; ROUTER_ROWS + 2 * INTERMEDIATE]);
+        let buffers = MoeStepBuffers {
+            intermediate_handle: gdn_chain_upload(&backend, &vec![0.0f32; TOP_K * INTERMEDIATE]),
+            expert_out_handle: gdn_chain_upload(&backend, &vec![0.0f32; TOP_K * HIDDEN]),
+            shared_act_handle: gdn_chain_upload(&backend, &vec![0.0f32; INTERMEDIATE]),
+            shared_out_handle: gdn_chain_upload(&backend, &vec![0.0f32; HIDDEN]),
+            combined_handle: gdn_chain_upload(&backend, &vec![0.0f32; HIDDEN]),
+        };
+        let ids_h = backend
+            .upload_raw(&vec![0u8; TOP_K * 4])
+            .expect("ids buffer");
+        let weights_h = backend
+            .upload_raw(&vec![0u8; TOP_K * 4])
+            .expect("weights buffer");
+        let status_h = backend.upload_raw(&[0u8; 4]).expect("status buffer");
+        // Table layout: gate[ROUTER_ROWS] | up[ROUTER_ROWS] | down[ROUTER_ROWS].
+        let mut table = vec![0u64; ROUTER_ROWS * 3];
+        for (expert, (gate_h, up_h, down_h)) in per_expert.iter().enumerate() {
+            table[expert] = *gate_h;
+            table[ROUTER_ROWS + expert] = *up_h;
+            table[2 * ROUTER_ROWS + expert] = *down_h;
+        }
+        let table_bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let table_h = backend.upload_raw(&table_bytes).expect("table buffer");
+        let expected_logits = moe_chain_matvec(&router, ROUTER_ROWS, HIDDEN, &input);
+        // Host shared reference.
+        let gate_values = moe_chain_matvec(&shared_gate, INTERMEDIATE, HIDDEN, &input);
+        let up_values = moe_chain_matvec(&shared_up, INTERMEDIATE, HIDDEN, &input);
+        let activation: Vec<f32> = gate_values
+            .iter()
+            .zip(&up_values)
+            .map(|(&gate, &up)| (gate * (1.0f32 / (1.0f32 + (-gate).exp()))) * up)
+            .collect();
+        let shared_output = moe_chain_matvec(&shared_down, HIDDEN, INTERMEDIATE, &activation);
+        let mut gate_dot = 0.0f32;
+        for (weight, value) in scalar_gate.iter().zip(&input) {
+            gate_dot += weight * value;
+        }
+        let shared_scale = 1.0f32 / (1.0f32 + (-gate_dot).exp());
+        for normalize in [true, false] {
+            for (has_scale, shared_multiplier) in [(true, shared_scale), (false, 1.0f32)] {
+                let mut actual = vec![0.0f32; HIDDEN];
+                let mut ids = vec![0i32; TOP_K];
+                let mut weights = vec![0.0f32; TOP_K];
+                let status = backend
+                    .moe_step_device_indirect(
+                        &input,
+                        input_h,
+                        router_h,
+                        ROUTER_ROWS,
+                        shared_gate_h,
+                        shared_up_h,
+                        INTERMEDIATE,
+                        proj_h,
+                        TOP_K,
+                        normalize,
+                        1.75,
+                        HIDDEN,
+                        INTERMEDIATE,
+                        geometry,
+                        geometry,
+                        shared_down_h,
+                        has_scale.then_some(shared_scale),
+                        MoeIndirectBuffers {
+                            ids_handle: ids_h,
+                            weights_handle: weights_h,
+                            status_handle: status_h,
+                            handle_table_handle: table_h,
+                        },
+                        buffers,
+                        &mut actual,
+                        &mut ids,
+                        &mut weights,
+                    )
+                    .expect("indirect MoE step");
+                assert_eq!(status, 0, "indirect chain must succeed with a full table");
+                let (expected_ids, expected_weights) =
+                    host_reference_route(&expected_logits, TOP_K, normalize, 1.75);
+                let ids_usize: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+                assert_eq!(ids_usize, expected_ids);
+                for (actual, expected) in weights.iter().zip(&expected_weights) {
+                    assert!(
+                        (actual - expected).abs() <= 1e-6,
+                        "order weights {actual} vs host {expected}"
+                    );
+                }
+                let gate_handles: Vec<u64> =
+                    expected_ids.iter().map(|&e| per_expert[e].0).collect();
+                let up_handles: Vec<u64> = expected_ids.iter().map(|&e| per_expert[e].1).collect();
+                let down_handles: Vec<u64> =
+                    expected_ids.iter().map(|&e| per_expert[e].2).collect();
+                let reference_experts = backend
+                    .expert_fused_batch(
+                        &gate_handles,
+                        &up_handles,
+                        &down_handles,
+                        &input,
+                        HIDDEN,
+                        INTERMEDIATE,
+                        geometry.dtype,
+                        geometry.block_bytes,
+                        geometry.block_elements,
+                        geometry.dtype,
+                        geometry.block_bytes,
+                        geometry.block_elements,
+                    )
+                    .expect("reference expert fused batch");
+                let mut expected = vec![0.0f32; HIDDEN];
+                for (rank, &weight) in expected_weights.iter().enumerate() {
+                    for (slot, value) in expected
+                        .iter_mut()
+                        .zip(&reference_experts[rank * HIDDEN..(rank + 1) * HIDDEN])
+                    {
+                        *slot += weight * value;
+                    }
+                }
+                for (slot, &value) in expected.iter_mut().zip(&shared_output) {
+                    *slot += value * shared_multiplier;
+                }
+                assert_f32_close(
+                    &actual,
+                    &expected,
+                    1e-4,
+                    &format!(
+                        "indirect MoE output (normalize {normalize}, shared scale {has_scale})"
+                    ),
+                );
+            }
+        }
+        // Status 1: mask the host top-1 expert's gate handle; ids/weights stay
+        // valid, the output is discarded by the caller.
+        let (top1, _) = host_reference_route(&expected_logits, TOP_K, true, 1.0);
+        let mut masked = table.clone();
+        masked[top1[0]] = 0;
+        let masked_bytes: Vec<u8> = masked.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let masked_h = backend.upload_raw(&masked_bytes).expect("masked table");
+        let mut actual = vec![0.0f32; HIDDEN];
+        let mut ids = vec![0i32; TOP_K];
+        let mut weights = vec![0.0f32; TOP_K];
+        let status = backend
+            .moe_step_device_indirect(
+                &input,
+                input_h,
+                router_h,
+                ROUTER_ROWS,
+                shared_gate_h,
+                shared_up_h,
+                INTERMEDIATE,
+                proj_h,
+                TOP_K,
+                true,
+                1.0,
+                HIDDEN,
+                INTERMEDIATE,
+                geometry,
+                geometry,
+                shared_down_h,
+                Some(shared_scale),
+                MoeIndirectBuffers {
+                    ids_handle: ids_h,
+                    weights_handle: weights_h,
+                    status_handle: status_h,
+                    handle_table_handle: masked_h,
+                },
+                buffers,
+                &mut actual,
+                &mut ids,
+                &mut weights,
+            )
+            .expect("indirect step status 1");
+        assert_eq!(status, 1, "masked handle must surface as status 1");
+        assert_eq!(ids.iter().map(|&id| id as usize).collect::<Vec<_>>(), top1);
+        let _ = backend.free_raw(masked_h);
+        for handle in [
+            router_h,
+            shared_gate_h,
+            shared_up_h,
+            shared_down_h,
+            input_h,
+            proj_h,
+            buffers.intermediate_handle,
+            buffers.expert_out_handle,
+            buffers.shared_act_handle,
+            buffers.shared_out_handle,
+            buffers.combined_handle,
+            ids_h,
+            weights_h,
+            status_h,
+            table_h,
         ] {
             let _ = backend.free_raw(handle);
         }

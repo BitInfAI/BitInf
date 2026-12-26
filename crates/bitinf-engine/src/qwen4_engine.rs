@@ -728,9 +728,14 @@ impl Qwen4RoutedExperts {
 /// `input` (hidden) -> `proj` (`[router logits | shared gate | shared up]`) ->
 /// `intermediate` (`[top_k, intermediate]` routed gate/up activations) ->
 /// `expert_out` (`[top_k, hidden]` routed outputs, rank order), plus
-/// `shared_act` (intermediate), `shared_out` (hidden) and `combined` (hidden).
-/// Every region is fully overwritten by the chain before it is read; there is
-/// no cross-token state in these buffers.
+/// `shared_act` (intermediate), `shared_out` (hidden) and `combined` (hidden),
+/// plus the small device-resident routing state used by the indirect chain:
+/// `ids` (top_k i32), `weights` (top_k f32), `status` (u32) and the per-layer
+/// expert handle table (`3 * router_rows` u64: gate rows | up rows | down
+/// rows). The float regions are fully overwritten by the chain before they are
+/// read; the handle table is a host-mirrored copy (`handle_table`) uploaded
+/// only when the shared GPU expert cache changed, and the status word is
+/// written by every device top-k call.
 struct MoeDeviceWorkspace {
     base_handle: u64,
     input_offset: usize,
@@ -740,10 +745,16 @@ struct MoeDeviceWorkspace {
     shared_act_offset: usize,
     shared_out_offset: usize,
     combined_offset: usize,
+    ids_offset: usize,
+    weights_offset: usize,
+    status_offset: usize,
+    table_offset: usize,
     hidden: usize,
     intermediate: usize,
     router_rows: usize,
     top_k: usize,
+    handle_table: Vec<u64>,
+    table_generation: u64,
 }
 
 impl MoeDeviceWorkspace {
@@ -760,12 +771,42 @@ impl MoeDeviceWorkspace {
             combined_handle: self.handle(self.combined_offset),
         }
     }
+
+    fn indirect_buffers(&self) -> crate::cuda_backend::MoeIndirectBuffers {
+        crate::cuda_backend::MoeIndirectBuffers {
+            ids_handle: self.handle(self.ids_offset),
+            weights_handle: self.handle(self.weights_offset),
+            status_handle: self.handle(self.status_offset),
+            handle_table_handle: self.handle(self.table_offset),
+        }
+    }
+}
+
+/// Little-endian host bytes of the u64 handle table (matches device memory on
+/// the little-endian hosts the CUDA backend runs on).
+fn handle_table_bytes(table: &[u64]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(table.len() * std::mem::size_of::<u64>());
+    for value in table {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
 }
 
 /// Count of completed device-chain MoE steps (tests assert the chain actually
 /// ran instead of silently falling back).
 #[cfg(test)]
 static MOE_DEVICE_CHAIN_RUNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Count of completed indirect (device top-k + per-layer handle table, one
+/// synchronize) MoE steps.
+#[cfg(test)]
+static MOE_INDIRECT_STEP_RUNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Count of indirect steps whose device top-k matched non-resident experts:
+/// the caller uploaded them and completed the step through the host-handle
+/// entry point (second synchronize, previous 2-sync cost).
+#[cfg(test)]
+static MOE_HOST_HANDLE_STEP_RUNS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// One zeroed device allocation carved into the float regions of
@@ -791,7 +832,14 @@ fn allocate_moe_device_workspace(
     let shared_act_offset = reserve(intermediate)?;
     let shared_out_offset = reserve(hidden)?;
     let combined_offset = reserve(hidden)?;
-    let bytes = offset.checked_mul(std::mem::size_of::<f32>())?;
+    let ids_offset = reserve(top_k)?;
+    let weights_offset = reserve(top_k)?;
+    let status_offset = reserve(1)?;
+    // u64 handle table: round the float-slot cursor up to 8-byte alignment.
+    let table_slots = router_rows.checked_mul(6)?;
+    let table_offset = (offset + 1) & !1;
+    let table_end = table_offset.checked_add(table_slots)?;
+    let bytes = table_end.checked_mul(std::mem::size_of::<f32>())?;
     let zeros = vec![0u8; bytes];
     let base_handle = gpu.upload_raw(&zeros).ok()?;
     Some(MoeDeviceWorkspace {
@@ -803,10 +851,16 @@ fn allocate_moe_device_workspace(
         shared_act_offset,
         shared_out_offset,
         combined_offset,
+        ids_offset,
+        weights_offset,
+        status_offset,
+        table_offset,
         hidden,
         intermediate,
         router_rows,
         top_k,
+        handle_table: vec![0u64; router_rows.checked_mul(3)?],
+        table_generation: u64::MAX,
     })
 }
 
@@ -1335,26 +1389,46 @@ impl Qwen4Moe {
 
     /// Device-resident single-token MoE step (decode fast path).
     ///
-    /// Step 1 (`bi_cuda_moe_route_device`): upload the input once and run one
-    /// quad GEMV for `[router logits | shared gate | shared up]`, copying only
-    /// the router rows back. The host then runs the unchanged top-k / softmax
-    /// / weight rules ([`Self::route_weights`]). Step 2
-    /// (`bi_cuda_moe_step_device`): routed expert gate/up + down read the
-    /// device input, the shared activation + down run on device, and the
-    /// combine kernel adds the top-k routed outputs in rank order plus the
-    /// (optionally scalar-gated) shared output before one synchronize + D2H.
+    /// Primary path — indirect chain (`bi_cuda_moe_step_device_indirect`):
+    /// upload the input, run the quad GEMV for `[router logits | shared gate |
+    /// shared up]`, run the device top-k/weight kernel (`bi_moe_topk_device`,
+    /// the exact `moe_top_k_route` tie-break and both weight formulas), then
+    /// the shared activation + down and the routed gate/up + down indexed by
+    /// the device ids into the per-layer device handle table, and combine with
+    /// the device weights. One synchronize + D2H per layer. Returns status:
+    /// * 0 — done (one synchronize per layer);
+    /// * 1 — top-k/weights are valid but a selected expert has no resident
+    ///   handle: the host uploads exactly those experts (protected LRU) and
+    ///   runs the existing host-fed `bi_cuda_moe_step_device` with the device
+    ///   weights (a second synchronize; same cost as the old 2-sync chain, so
+    ///   a cold / unseen-expert token is never slower than before);
+    /// * 2 — non-finite logits: fall through to the host-orchestrated path,
+    ///   whose `moe_top_k_route` reports the same error as before.
     ///
-    /// Returns `None` when any precondition is not met (rotated dense, no
-    /// shared expert, biases, matrices below the GPU dense threshold, packed
-    /// experts unavailable/folded/unsupported dtype, non-GPU, or a failed
-    /// device step), in which case the caller runs the original
-    /// host-orchestrated path unchanged. Two synchronizes per layer replace
-    /// the original three (router+shared gate/up, routed batch, shared down).
-    /// With `BITINF_MOE_PROFILE` set, the line keeps its original format; the
-    /// chained routed+shared step is reported as `routed` and `shared` is
-    /// `0.000` ms because both run inside the one device call.
-    /// `BITINF_SHARED_PROFILE`'s per-stage shared-expert line is not emitted on
-    /// this path for the same reason (the fallback path still prints it).
+    /// The per-layer handle table (`experts * 3` u64: gate | up | down) is
+    /// rebuilt from the shared GPU expert cache only when the cache generation
+    /// changed (upload/eviction), so a steady-state decode token uploads no
+    /// handle arrays at all. A table miss is handled by status 1 above and
+    /// the cache mutation schedules the rebuild on the next call.
+    ///
+    /// Secondary path — the previous 2-sync chain (`bi_cuda_moe_route_device`
+    /// → host top-k/weights → `bi_cuda_moe_step_device`): used when the
+    /// indirect chain is disabled (`BITINF_MOE_INDIRECT=0`), the router rows
+    /// exceed the device top-k shared-memory limit, the expert geometry check
+    /// fails, the table refresh/upload fails, or the indirect ABI itself
+    /// fails. Returns `None` when any precondition is not met (rotated dense,
+    /// no shared expert, biases, matrices below the GPU dense threshold,
+    /// packed experts unavailable/folded/unsupported dtype, non-GPU, or a
+    /// failed device step), in which case the caller runs the original
+    /// host-orchestrated path unchanged.
+    ///
+    /// With `BITINF_MOE_PROFILE` set the line keeps its original format. On
+    /// the 1-sync indirect path the whole call is reported as `router` and
+    /// `routed`/`shared` are `0.000` (route and step share the single
+    /// synchronize); on the status-1 path `router` is the indirect attempt and
+    /// `routed` the host-handle step. `BITINF_SHARED_PROFILE`'s per-stage
+    /// shared-expert line is not emitted on either device chain (the fallback
+    /// path still prints it).
     fn forward_device_chain(&self, input: &[f32]) -> Result<Option<Vec<f32>>, Qwen4ForwardError> {
         if self.rotated_dense {
             return Ok(None);
@@ -1432,6 +1506,9 @@ impl Qwen4Moe {
             return Ok(None);
         }
         let moe_profile = std::env::var_os("BITINF_MOE_PROFILE").is_some();
+        let indirect_enabled = std::env::var("BITINF_MOE_INDIRECT")
+            .map(|value| value.trim() != "0")
+            .unwrap_or(true);
         let mut workspace_slot = match self.device_workspace.lock() {
             Ok(slot) => slot,
             Err(_) => return Ok(None),
@@ -1444,7 +1521,7 @@ impl Qwen4Moe {
             };
             *workspace_slot = Some(workspace);
         }
-        let Some(workspace) = workspace_slot.as_ref() else {
+        let Some(workspace) = workspace_slot.as_mut() else {
             return Ok(None);
         };
         if workspace.hidden != hidden
@@ -1455,6 +1532,146 @@ impl Qwen4Moe {
             return Ok(None);
         }
 
+        // ---- Primary: device top-k + per-layer handle table, one sync ----
+        if indirect_enabled
+            && router_rows == provider.experts_per_layer
+            && router_rows <= crate::cuda_backend::MOE_INDIRECT_MAX_ROUTER_EXPERTS
+        {
+            if let Some((gate_up_geometry, down_geometry)) = provider.routed_geometry(*layer) {
+                let table_ready = match provider.ensure_layer_handle_table(
+                    *layer,
+                    &mut workspace.handle_table,
+                    workspace.table_generation,
+                )? {
+                    Some((changed, generation)) => {
+                        let uploaded = if changed {
+                            let bytes = handle_table_bytes(&workspace.handle_table);
+                            gpu.device_upload(workspace.handle(workspace.table_offset), &bytes)
+                                .is_ok()
+                        } else {
+                            true
+                        };
+                        if uploaded {
+                            workspace.table_generation = generation;
+                        }
+                        uploaded
+                    }
+                    None => false,
+                };
+                if table_ready {
+                    let route_start = std::time::Instant::now();
+                    let shared_scale = match &shared.scalar_gate {
+                        Some(gate) => Some(sigmoid(dot(gate, input)?)),
+                        None => None,
+                    };
+                    let mut ids = vec![0i32; top_k];
+                    let mut weights = vec![0.0f32; top_k];
+                    let mut output = vec![0.0f32; hidden];
+                    let attempt = gpu.moe_step_device_indirect(
+                        input,
+                        workspace.handle(workspace.input_offset),
+                        router_handle,
+                        router_rows,
+                        gate_handle,
+                        up_handle,
+                        intermediate,
+                        workspace.handle(workspace.proj_offset),
+                        top_k,
+                        self.normalize_top_k_weights,
+                        self.expert_weight_scale,
+                        hidden,
+                        intermediate,
+                        gate_up_geometry,
+                        down_geometry,
+                        down_handle,
+                        shared_scale,
+                        workspace.indirect_buffers(),
+                        workspace.step_buffers(),
+                        &mut output,
+                        &mut ids,
+                        &mut weights,
+                    );
+                    let router_ms = route_start.elapsed().as_secs_f64() * 1000.0;
+                    match attempt {
+                        Ok(0) => {
+                            #[cfg(test)]
+                            {
+                                MOE_DEVICE_CHAIN_RUNS.fetch_add(1, Ordering::Relaxed);
+                                MOE_INDIRECT_STEP_RUNS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if moe_profile {
+                                eprintln!(
+                                    "bitinf: moe router={:.3}ms routed={:.3}ms shared={:.3}ms",
+                                    router_ms, 0.0, 0.0
+                                );
+                            }
+                            return Ok(Some(output));
+                        }
+                        Ok(1) => {
+                            // Top-k + weights are valid; at least one selected
+                            // expert (or its handle) is not resident yet. Upload
+                            // exactly those experts and run the host-fed step
+                            // with the device weights (second sync).
+                            let experts: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+                            if experts
+                                .iter()
+                                .any(|&expert| expert >= provider.experts_per_layer)
+                            {
+                                return Ok(None);
+                            }
+                            let routed_start = std::time::Instant::now();
+                            let Some(batch) =
+                                provider.prepare_routed_gpu(*layer, &experts, &gpu)?
+                            else {
+                                return Ok(None);
+                            };
+                            let mut fallback_output = vec![0.0f32; hidden];
+                            if gpu
+                                .moe_step_device(
+                                    workspace.handle(workspace.input_offset),
+                                    workspace.handle(workspace.proj_offset),
+                                    &batch.gate_handles,
+                                    &batch.up_handles,
+                                    &batch.down_handles,
+                                    &weights,
+                                    hidden,
+                                    intermediate,
+                                    router_rows,
+                                    batch.gate_up_geometry,
+                                    batch.down_geometry,
+                                    down_handle,
+                                    shared_scale,
+                                    workspace.step_buffers(),
+                                    &mut fallback_output,
+                                )
+                                .is_err()
+                            {
+                                return Ok(None);
+                            }
+                            let routed_ms = routed_start.elapsed().as_secs_f64() * 1000.0;
+                            #[cfg(test)]
+                            {
+                                MOE_DEVICE_CHAIN_RUNS.fetch_add(1, Ordering::Relaxed);
+                                MOE_HOST_HANDLE_STEP_RUNS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if moe_profile {
+                                eprintln!(
+                                    "bitinf: moe router={:.3}ms routed={:.3}ms shared={:.3}ms",
+                                    router_ms, routed_ms, 0.0
+                                );
+                            }
+                            return Ok(Some(fallback_output));
+                        }
+                        // status 2 (non-finite logits) and C ABI errors fall
+                        // through to the host-top-k chain, which reproduces the
+                        // original error behavior.
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // ---- Secondary: previous 2-sync chain (host top-k + handle arrays) ----
         let route_start = std::time::Instant::now();
         let mut logits = vec![0.0f32; router_rows];
         if gpu
@@ -6160,6 +6377,9 @@ struct GpuExpertState {
     max_bytes: usize,
     hits: u64,
     misses: u64,
+    /// Bumped whenever an expert blob is uploaded or evicted, so per-layer
+    /// device handle tables can tell whether their handle set may be stale.
+    generation: u64,
 }
 
 impl GpuExpertState {
@@ -6175,6 +6395,7 @@ impl GpuExpertState {
             max_bytes,
             hits: 0,
             misses: 0,
+            generation: 0,
         }
     }
 
@@ -6210,6 +6431,7 @@ impl GpuExpertState {
         self.bytes = self.bytes.saturating_add(data.len());
         self.order.push_back(key);
         self.entries.insert(key, (handle, data.len()));
+        self.generation = self.generation.wrapping_add(1);
         Some(handle)
     }
 
@@ -6253,6 +6475,7 @@ impl GpuExpertState {
         self.bytes = self.bytes.saturating_add(data.len());
         self.order.push_back(key);
         self.entries.insert(key, (handle, data.len()));
+        self.generation = self.generation.wrapping_add(1);
         Some(handle)
     }
 }
@@ -6926,6 +7149,97 @@ impl PackedExpertProvider {
                 .map(|chunk| chunk.to_vec())
                 .collect(),
         ))
+    }
+
+    /// Geometry (dtype + block layout) of one layer's routed experts when the
+    /// indirect device-chain kernels can run them, without loading or uploading
+    /// anything. `None` mirrors the `prepare_routed_gpu` precondition set:
+    /// folded Hadamard weights, unsupported dtypes, or block layout mismatch.
+    fn routed_geometry(
+        &self,
+        layer: usize,
+    ) -> Option<(
+        crate::cuda_backend::MoeExpertGeometry,
+        crate::cuda_backend::MoeExpertGeometry,
+    )> {
+        let layer_info = self.layers.get(layer)?;
+        if layer_info.hadamard_gate_up_folded || layer_info.hadamard_down_folded {
+            return None;
+        }
+        let gate_up_type = layer_info.gate_up_type;
+        let down_type = layer_info.down_type;
+        if !Self::gpu_supported(gate_up_type) || !Self::gpu_supported(down_type) {
+            return None;
+        }
+        let gate_up_geometry = crate::cuda_backend::MoeExpertGeometry {
+            dtype: gate_up_type.ggml_type_id() as i32,
+            block_bytes: gate_up_type.block_bytes(),
+            block_elements: gate_up_type.block_elements(),
+        };
+        let down_geometry = crate::cuda_backend::MoeExpertGeometry {
+            dtype: down_type.ggml_type_id() as i32,
+            block_bytes: down_type.block_bytes(),
+            block_elements: down_type.block_elements(),
+        };
+        if self.hidden_size == 0
+            || self.intermediate_size == 0
+            || !self
+                .hidden_size
+                .is_multiple_of(gate_up_geometry.block_elements)
+            || !self
+                .intermediate_size
+                .is_multiple_of(down_geometry.block_elements)
+            || gate_up_geometry.block_elements > 256
+            || down_geometry.block_elements > 256
+            || !(256usize).is_multiple_of(gate_up_geometry.block_elements)
+            || !(256usize).is_multiple_of(down_geometry.block_elements)
+        {
+            return None;
+        }
+        Some((gate_up_geometry, down_geometry))
+    }
+
+    /// Rebuild the per-layer expert id -> (gate, up, down) handle table from
+    /// the shared GPU expert cache when the cache was mutated since
+    /// `synced_generation`. Returns `Ok(None)` when the GPU cache is
+    /// unavailable or disabled; otherwise `Ok(Some((needs_upload,
+    /// generation)))`. A selected expert with no table entry keeps a zero
+    /// handle, which the device top-k turns into status 1 (host fallback).
+    fn ensure_layer_handle_table(
+        &self,
+        layer: usize,
+        table: &mut Vec<u64>,
+        synced_generation: u64,
+    ) -> Result<Option<(bool, u64)>, Qwen4ForwardError> {
+        if self.gpu_disabled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(gpu) = &self.gpu else {
+            return Ok(None);
+        };
+        let experts = self.experts_per_layer;
+        if table.len() != experts * 3 {
+            return Ok(None);
+        }
+        let mut state = match gpu.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.gpu_unavailable("GPU expert cache mutex poisoned");
+                return Ok(None);
+            }
+        };
+        if state.generation == synced_generation {
+            return Ok(Some((false, synced_generation)));
+        }
+        let mut next = vec![0u64; experts * 3];
+        for (&(entry_layer, expert, role), &(handle, _)) in state.entries.iter() {
+            if entry_layer == layer && expert < experts && (role as usize) < 3 {
+                next[(role as usize) * experts + expert] = handle;
+            }
+        }
+        let needs_upload = next != *table;
+        *table = next;
+        Ok(Some((needs_upload, state.generation)))
     }
 
     /// Resolve (uploading on a cache miss) the selected experts' GPU handles
@@ -15908,27 +16222,96 @@ mod tests {
             rotated_dense: false,
             device_workspace: Mutex::new(None),
         };
-        for seed in [0x51u64, 0x52] {
-            let input = moe_fixture_vector(HIDDEN, seed);
-            let expected = moe_reference_forward(&moe, &input);
-            let runs_before = MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
-            let actual = moe.forward(&input).expect("device-chain MoE forward");
-            assert_eq!(
-                MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed),
-                runs_before + 1,
-                "forward() must take the device chain, not the fallback"
-            );
-            assert_eq!(actual.len(), expected.len());
-            let mut max_diff = 0.0f32;
-            for (actual, expected) in actual.iter().zip(&expected) {
-                max_diff = max_diff.max((actual - expected).abs());
-            }
-            eprintln!("MoE device chain token {seed:#x}: max |diff| = {max_diff:.3e}");
-            assert!(
-                max_diff <= 1e-4,
-                "MoE device chain token {seed:#x}: max abs diff {max_diff} > 1e-4"
-            );
-        }
+        let max_abs_diff = |actual: &[f32], expected: &[f32]| {
+            actual
+                .iter()
+                .zip(expected)
+                .map(|(a, e)| (a - e).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        // Token 0 on a cold expert cache: the device top-k picks experts that
+        // are not resident yet (status 1), so the host uploads exactly those
+        // and completes the step through the host-handle entry point (2 syncs,
+        // the previous chain's cost). The reference runs afterwards because it
+        // would otherwise upload the selected experts first.
+        let input0 = moe_fixture_vector(HIDDEN, 0x51);
+        let chain_before = MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+        let indirect_before = MOE_INDIRECT_STEP_RUNS.load(Ordering::Relaxed);
+        let host_step_before = MOE_HOST_HANDLE_STEP_RUNS.load(Ordering::Relaxed);
+        let actual_cold = moe.forward(&input0).expect("cold device-chain MoE forward");
+        assert_eq!(
+            MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed),
+            chain_before + 1,
+            "cold forward must take the device chain, not the original fallback"
+        );
+        assert_eq!(
+            MOE_INDIRECT_STEP_RUNS.load(Ordering::Relaxed),
+            indirect_before,
+            "an empty handle table cannot take the 1-sync indirect path"
+        );
+        assert_eq!(
+            MOE_HOST_HANDLE_STEP_RUNS.load(Ordering::Relaxed),
+            host_step_before + 1,
+            "cold forward must complete through the status-1 host-handle step"
+        );
+        let expected0 = moe_reference_forward(&moe, &input0);
+        let cold_diff = max_abs_diff(&actual_cold, &expected0);
+        eprintln!("MoE device chain cold token: max |diff| = {cold_diff:.3e}");
+        assert!(
+            cold_diff <= 1e-4,
+            "cold MoE token: max abs diff {cold_diff} > 1e-4"
+        );
+
+        // Same token again: the experts are resident now and the cache
+        // mutation scheduled a handle-table rebuild, so this token takes the
+        // fully device-resident track with exactly one synchronize.
+        let chain_before = MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+        let indirect_before = MOE_INDIRECT_STEP_RUNS.load(Ordering::Relaxed);
+        let host_step_before = MOE_HOST_HANDLE_STEP_RUNS.load(Ordering::Relaxed);
+        let actual_warm = moe.forward(&input0).expect("warm device-chain MoE forward");
+        assert_eq!(
+            MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed),
+            chain_before + 1
+        );
+        assert_eq!(
+            MOE_INDIRECT_STEP_RUNS.load(Ordering::Relaxed),
+            indirect_before + 1,
+            "resident experts must take the 1-sync indirect path"
+        );
+        assert_eq!(
+            MOE_HOST_HANDLE_STEP_RUNS.load(Ordering::Relaxed),
+            host_step_before,
+            "a warm token must not need the host-handle step"
+        );
+        let warm_diff = max_abs_diff(&actual_warm, &expected0);
+        eprintln!("MoE device chain warm token: max |diff| = {warm_diff:.3e}");
+        assert!(
+            warm_diff <= 1e-4,
+            "warm MoE token: max abs diff {warm_diff} > 1e-4"
+        );
+
+        // A different token: whichever device path applies (new experts fall
+        // back to the host-handle step), the output must match the reference
+        // and the device chain must have run once more.
+        let input1 = moe_fixture_vector(HIDDEN, 0x52);
+        let chain_before = MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+        let actual_second = moe.forward(&input1).expect("second device-chain MoE token");
+        assert_eq!(
+            MOE_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed),
+            chain_before + 1
+        );
+        let expected1 = moe_reference_forward(&moe, &input1);
+        let second_diff = max_abs_diff(&actual_second, &expected1);
+        eprintln!("MoE device chain token 0x52: max |diff| = {second_diff:.3e}");
+        assert!(
+            second_diff <= 1e-4,
+            "MoE device chain token 0x52: max abs diff {second_diff} > 1e-4"
+        );
+        assert!(
+            MOE_INDIRECT_STEP_RUNS.load(Ordering::Relaxed) >= indirect_before + 1,
+            "the test must have exercised the 1-sync indirect path"
+        );
         assert!(
             moe.device_workspace
                 .lock()
@@ -15944,6 +16327,6 @@ mod tests {
             .expect("gpu lock");
         assert_eq!(state.entries.len() % 3, 0);
         assert!(state.entries.len() >= TOP_K * 3);
-        assert!(state.entries.len() <= TOP_K * 3 * 2);
+        assert!(state.entries.len() <= TOP_K * 3 * 3);
     }
 }

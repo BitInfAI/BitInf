@@ -1388,6 +1388,23 @@ struct BiMoeWeights {
     float weights[BI_MOE_MAX_TOP_K];
 };
 
+// Largest router-row count the device top-k kernel supports: one block of
+// BI_MOE_TOPK_THREADS threads keeps the logits, the taken bitmap, the selected
+// ids and the warp reduction slots in dynamic shared memory (<= 48 KiB).
+#define BI_MOE_MAX_ROUTER_EXPERTS 8192
+#define BI_MOE_TOPK_THREADS 256
+
+// IEEE total-order key matching Rust's `f32::total_cmp`: comparing these as
+// signed ints reproduces total_cmp exactly (-0.0 < +0.0, NaNs ordered by
+// payload), so descending key order with a lower-index tie break is the same
+// selection order as `moe_top_k_route`.
+__device__ static inline int bi_moe_total_order_key(float value) {
+    unsigned int bits = __float_as_uint(value);
+    int key = (int)bits;
+    key ^= (int)(((unsigned int)(key >> 31)) >> 1);
+    return key;
+}
+
 // Shared-expert activation: one thread per intermediate element, matching the
 // host `silu(gate) * up` grouping (`silu` = g * (1 / (1 + exp(-g)))).
 extern "C" __global__ void bi_moe_shared_act(
@@ -1432,6 +1449,373 @@ extern "C" __global__ void bi_moe_combine(
         shared = __fmul_rn(shared, shared_scale);
     }
     out[index] = __fadd_rn(acc, shared);
+}
+
+// Combine with the route weights read from device memory (`weights` is the
+// top-k weight vector written by bi_moe_topk_device). Same arithmetic and
+// rank order as bi_moe_combine.
+extern "C" __global__ void bi_moe_combine_device(
+    const float *expert_out,
+    const float *shared_out,
+    const float *weights,
+    int top_k,
+    int hidden,
+    float shared_scale,
+    int has_shared_scale,
+    float *out)
+{
+    int index = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index >= hidden) {
+        return;
+    }
+    float acc = 0.0f;
+    for (int rank = 0; rank < top_k; ++rank) {
+        acc = __fadd_rn(acc, __fmul_rn(weights[rank], expert_out[(long long)rank * hidden + index]));
+    }
+    float shared = shared_out[index];
+    if (has_shared_scale != 0) {
+        shared = __fmul_rn(shared, shared_scale);
+    }
+    out[index] = __fadd_rn(acc, shared);
+}
+
+// ---------------------------------------------------------------------------
+// Device-side MoE routing (top-k expert ids + final route weights).
+//
+// Replicates the host `moe_top_k_route` + `route_weights` semantics:
+//   * selection order is descending `f32::total_cmp` on the logits with ties
+//     broken toward the lower expert index (the key below maps IEEE f32 bits
+//     to the same signed total order Rust's `total_cmp` uses);
+//   * `normalize_weights != 0`: softmax over the selected logits in rank order
+//     (max = first selected logit; exp; sum in rank order; divide) multiplied
+//     by `expert_weight_scale`;
+//   * `normalize_weights == 0`: softmax over all logits in expert-index order
+//     (max scan, exp, sum, divide), then `probabilities[id] * scale` per rank.
+// Status output: 0 = ok, 1 = top-k/weights valid but at least one selected
+// expert has no resident handle in the per-layer table, 2 = non-finite logits.
+// Weights are computed for status 0 and 1 (so the caller can upload the
+// missing experts and reuse them) and left at zero only for status 2; the
+// indexed expert kernels skip all work whenever status is nonzero so no
+// invalid handle is dereferenced.
+extern "C" __global__ void bi_moe_topk_device(
+    const float *logits, int num_experts, int top_k,
+    int normalize_weights, float expert_weight_scale,
+    const unsigned long long *gate_table,
+    const unsigned long long *up_table,
+    const unsigned long long *down_table,
+    int *ids_out, float *weights_out, unsigned int *status)
+{
+    extern __shared__ int shared_words[];
+    int tid = (int)threadIdx.x;
+    int lanes = (int)blockDim.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int warps = lanes >> 5;
+    float *s_logits = (float *)shared_words;
+    int taken_words = (num_experts + 31) >> 5;
+    unsigned int *s_taken = (unsigned int *)(s_logits + num_experts);
+    int *s_ids = (int *)(s_taken + taken_words);
+    int *s_warp_key = s_ids + top_k;
+    int *s_warp_idx = s_warp_key + 32;
+    __shared__ int s_bad;
+    __shared__ float s_max;
+    int nonfinite = 0;
+    for (int i = tid; i < num_experts; i += lanes) {
+        float value = logits[i];
+        s_logits[i] = value;
+        if (!isfinite(value)) nonfinite = 1;
+    }
+    for (int i = tid; i < taken_words; i += lanes) {
+        s_taken[i] = 0u;
+    }
+    if (tid == 0) {
+        *status = 0u;
+        for (int rank = 0; rank < top_k; ++rank) {
+            ids_out[rank] = 0;
+            weights_out[rank] = 0.0f;
+        }
+    }
+    int any_nonfinite = __syncthreads_or(nonfinite);
+    for (int rank = 0; rank < top_k; ++rank) {
+        int have = 0;
+        int best_key = 0;
+        int best_idx = 0;
+        for (int i = tid; i < num_experts; i += lanes) {
+            if (((s_taken[i >> 5] >> (i & 31)) & 1u) != 0u) continue;
+            int key = bi_moe_total_order_key(s_logits[i]);
+            if (have == 0 || key > best_key || (key == best_key && i < best_idx)) {
+                have = 1;
+                best_key = key;
+                best_idx = i;
+            }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            int other_key = __shfl_down_sync(0xffffffffu, best_key, offset);
+            int other_idx = __shfl_down_sync(0xffffffffu, best_idx, offset);
+            int other_have = __shfl_down_sync(0xffffffffu, have, offset);
+            if (other_have != 0 &&
+                (have == 0 || other_key > best_key || (other_key == best_key && other_idx < best_idx))) {
+                have = 1;
+                best_key = other_key;
+                best_idx = other_idx;
+            }
+        }
+        if (lane == 0) {
+            s_warp_key[warp] = best_key;
+            s_warp_idx[warp] = have != 0 ? best_idx : -1;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int final_idx = -1;
+            int final_key = 0;
+            for (int w = 0; w < warps; ++w) {
+                int idx = s_warp_idx[w];
+                if (idx < 0) continue;
+                int key = s_warp_key[w];
+                if (final_idx < 0 || key > final_key || (key == final_key && idx < final_idx)) {
+                    final_idx = idx;
+                    final_key = key;
+                }
+            }
+            s_ids[rank] = final_idx;
+            ids_out[rank] = final_idx;
+            s_taken[final_idx >> 5] |= (1u << (final_idx & 31));
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        int bad = any_nonfinite != 0 ? 2 : 0;
+        if (bad == 0) {
+            for (int rank = 0; rank < top_k; ++rank) {
+                int id = s_ids[rank];
+                if (id < 0 || id >= num_experts || gate_table[id] == 0 ||
+                    up_table[id] == 0 || down_table[id] == 0) {
+                    bad = 1;
+                    break;
+                }
+            }
+        }
+        s_bad = bad;
+    }
+    __syncthreads();
+    if (s_bad != 2) {
+        if (normalize_weights != 0) {
+            if (tid == 0) {
+                float max_value = s_logits[s_ids[0]];
+                float exps[BI_MOE_MAX_TOP_K];
+                float sum = 0.0f;
+                for (int rank = 0; rank < top_k; ++rank) {
+                    float value = expf(s_logits[s_ids[rank]] - max_value);
+                    exps[rank] = value;
+                    sum += value;
+                }
+                for (int rank = 0; rank < top_k; ++rank) {
+                    weights_out[rank] = (exps[rank] / sum) * expert_weight_scale;
+                }
+            }
+        } else {
+            if (tid == 0) {
+                float max_value = s_logits[0];
+                for (int i = 1; i < num_experts; ++i) {
+                    float value = s_logits[i];
+                    if (value > max_value) max_value = value;
+                }
+                s_max = max_value;
+            }
+            __syncthreads();
+            float max_value = s_max;
+            for (int i = tid; i < num_experts; i += lanes) {
+                s_logits[i] = expf(s_logits[i] - max_value);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float sum = 0.0f;
+                for (int i = 0; i < num_experts; ++i) {
+                    sum += s_logits[i];
+                }
+                for (int rank = 0; rank < top_k; ++rank) {
+                    weights_out[rank] = (s_logits[s_ids[rank]] / sum) * expert_weight_scale;
+                }
+            }
+        }
+    }
+    if (tid == 0) {
+        *status = (unsigned int)s_bad;
+    }
+}
+
+// Indexed routed-expert gate/up batch: like bi_expert_gate_up_batch, but the
+// per-rank expert is named by the device `expert_ids` vector and the handles
+// come from the per-layer handle table. Returns immediately when `status` is
+// nonzero so a non-resident selection (status 1) never dereferences a zero
+// handle.
+template <int DTYPE>
+__device__ static inline void bi_gate_up_batch_indexed_impl(
+    const unsigned long long *gate_handles,
+    const unsigned long long *up_handles,
+    const int *expert_ids,
+    const unsigned int *status,
+    int n_experts,
+    const float *input,
+    float *intermediate_out,
+    int hidden,
+    int intermediate,
+    int gu_blocks_per_row,
+    int gu_block_bytes,
+    int gu_block_elements,
+    float *shared)
+{
+    if (*status != 0u) {
+        return;
+    }
+    float *shared_g = shared;
+    float *shared_u = shared + blockDim.x;
+    long long line = (long long)blockIdx.x;
+    if (line >= (long long)n_experts * intermediate) {
+        return;
+    }
+    int rank = (int)(line / intermediate);
+    int row = (int)(line % intermediate);
+    int expert_index = (int)expert_ids[rank];
+    const unsigned char *gate = (const unsigned char *)gate_handles[expert_index];
+    const unsigned char *up = (const unsigned char *)up_handles[expert_index];
+    const unsigned char *gate_row =
+        gate + (long long)row * (long long)gu_blocks_per_row * (long long)gu_block_bytes;
+    const unsigned char *up_row =
+        up + (long long)row * (long long)gu_blocks_per_row * (long long)gu_block_bytes;
+    float gate_acc = 0.0f;
+    float up_acc = 0.0f;
+    int block_index = (int)threadIdx.x / gu_block_elements;
+    int inside = (int)threadIdx.x - block_index * gu_block_elements;
+    const int block_step = (int)blockDim.x / gu_block_elements;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x, block_index += block_step) {
+        const unsigned char *gate_block = gate_row + (long long)block_index * gu_block_bytes;
+        const unsigned char *up_block = up_row + (long long)block_index * gu_block_bytes;
+        gate_acc += bi_dequant_raw_value_t<DTYPE>(gate_block, inside) * input[col];
+        up_acc += bi_dequant_raw_value_t<DTYPE>(up_block, inside) * input[col];
+    }
+    float gate_sum = bi_warp_sum(gate_acc);
+    float up_sum = bi_warp_sum(up_acc);
+    if ((threadIdx.x & 31) == 0) {
+        shared_g[threadIdx.x >> 5] = gate_sum;
+        shared_u[threadIdx.x >> 5] = up_sum;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        int warps = (int)(blockDim.x >> 5);
+        float g = (int)threadIdx.x < warps ? shared_g[threadIdx.x] : 0.0f;
+        float u = (int)threadIdx.x < warps ? shared_u[threadIdx.x] : 0.0f;
+        g = bi_warp_sum(g);
+        u = bi_warp_sum(u);
+        if (threadIdx.x == 0) {
+            intermediate_out[line] = (g / (1.0f + expf(-g))) * u;
+        }
+    }
+}
+
+extern "C" __global__ void bi_expert_gate_up_batch_indexed(
+    const unsigned long long *gate_handles,
+    const unsigned long long *up_handles,
+    const int *expert_ids,
+    const unsigned int *status,
+    int n_experts,
+    const float *input,
+    float *intermediate_out,
+    int hidden,
+    int intermediate,
+    int gu_blocks_per_row,
+    int gu_block_bytes,
+    int gu_dtype,
+    int gu_block_elements)
+{
+    extern __shared__ float shared[];
+    switch (gu_dtype) {
+        case 18: bi_gate_up_batch_indexed_impl<18>(gate_handles, up_handles, expert_ids, status, n_experts, input, intermediate_out, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 20: bi_gate_up_batch_indexed_impl<20>(gate_handles, up_handles, expert_ids, status, n_experts, input, intermediate_out, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 21: bi_gate_up_batch_indexed_impl<21>(gate_handles, up_handles, expert_ids, status, n_experts, input, intermediate_out, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 22: bi_gate_up_batch_indexed_impl<22>(gate_handles, up_handles, expert_ids, status, n_experts, input, intermediate_out, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 23: bi_gate_up_batch_indexed_impl<23>(gate_handles, up_handles, expert_ids, status, n_experts, input, intermediate_out, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 42: bi_gate_up_batch_indexed_impl<42>(gate_handles, up_handles, expert_ids, status, n_experts, input, intermediate_out, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        default: break;
+    }
+}
+
+template <int DTYPE>
+__device__ static inline void bi_down_batch_indexed_impl(
+    const unsigned long long *down_handles,
+    const int *expert_ids,
+    const unsigned int *status,
+    int n_experts,
+    const float *intermediate_in,
+    float *out,
+    int hidden,
+    int intermediate,
+    int down_blocks_per_row,
+    int down_block_bytes,
+    int down_block_elements,
+    float *shared)
+{
+    if (*status != 0u) {
+        return;
+    }
+    long long line = (long long)blockIdx.x;
+    if (line >= (long long)n_experts * hidden) {
+        return;
+    }
+    int rank = (int)(line / hidden);
+    int row = (int)(line % hidden);
+    int expert_index = (int)expert_ids[rank];
+    const unsigned char *down = (const unsigned char *)down_handles[expert_index];
+    const unsigned char *down_row =
+        down + (long long)row * (long long)down_blocks_per_row * (long long)down_block_bytes;
+    const float *intermediate_ptr = intermediate_in + (long long)rank * intermediate;
+    float acc = 0.0f;
+    int block_index = (int)threadIdx.x / down_block_elements;
+    int inside = (int)threadIdx.x - block_index * down_block_elements;
+    const int block_step = (int)blockDim.x / down_block_elements;
+    for (int col = threadIdx.x; col < intermediate; col += blockDim.x, block_index += block_step) {
+        const unsigned char *block = down_row + (long long)block_index * down_block_bytes;
+        acc += bi_dequant_raw_value_t<DTYPE>(block, inside) * intermediate_ptr[col];
+    }
+    float total = bi_warp_sum(acc);
+    if ((threadIdx.x & 31) == 0) {
+        shared[threadIdx.x >> 5] = total;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        int warps = (int)(blockDim.x >> 5);
+        float value = (int)threadIdx.x < warps ? shared[threadIdx.x] : 0.0f;
+        value = bi_warp_sum(value);
+        if (threadIdx.x == 0) {
+            out[line] = value;
+        }
+    }
+}
+
+extern "C" __global__ void bi_expert_down_batch_indexed(
+    const unsigned long long *down_handles,
+    const int *expert_ids,
+    const unsigned int *status,
+    int n_experts,
+    const float *intermediate_in,
+    float *out,
+    int hidden,
+    int intermediate,
+    int down_blocks_per_row,
+    int down_block_bytes,
+    int down_dtype,
+    int down_block_elements)
+{
+    extern __shared__ float shared[];
+    switch (down_dtype) {
+        case 18: bi_down_batch_indexed_impl<18>(down_handles, expert_ids, status, n_experts, intermediate_in, out, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 20: bi_down_batch_indexed_impl<20>(down_handles, expert_ids, status, n_experts, intermediate_in, out, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 21: bi_down_batch_indexed_impl<21>(down_handles, expert_ids, status, n_experts, intermediate_in, out, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 22: bi_down_batch_indexed_impl<22>(down_handles, expert_ids, status, n_experts, intermediate_in, out, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 23: bi_down_batch_indexed_impl<23>(down_handles, expert_ids, status, n_experts, intermediate_in, out, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 42: bi_down_batch_indexed_impl<42>(down_handles, expert_ids, status, n_experts, intermediate_in, out, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        default: break;
+    }
 }
 
 #ifndef __CUDA_ARCH__
@@ -1485,6 +1869,10 @@ struct BiCudaState {
     CUfunction hc_read_up;
     CUfunction moe_shared_act;
     CUfunction moe_combine;
+    CUfunction moe_topk_device;
+    CUfunction moe_combine_device;
+    CUfunction expert_gate_up_indexed;
+    CUfunction expert_down_indexed;
     CUdevice device;
     CUcontext context;
     CUdeviceptr scratch_in;
@@ -1538,6 +1926,10 @@ void bi_cuda_reset_functions() {
     bi_cuda_state.hc_read_up = nullptr;
     bi_cuda_state.moe_shared_act = nullptr;
     bi_cuda_state.moe_combine = nullptr;
+    bi_cuda_state.moe_topk_device = nullptr;
+    bi_cuda_state.moe_combine_device = nullptr;
+    bi_cuda_state.expert_gate_up_indexed = nullptr;
+    bi_cuda_state.expert_down_indexed = nullptr;
 }
 
 int bi_cuda_ensure_context(char *errbuf, size_t errlen) {
@@ -1655,7 +2047,7 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         bi_cuda_unload_module();
         return failure;
     }
-    const char *names[22] = {
+    const char *names[26] = {
         "bi_gemv_f32",
         "bi_matmul_f32",
         "bi_gemv_quant_raw",
@@ -1678,8 +2070,12 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         "bi_hc_read_up",
         "bi_moe_shared_act",
         "bi_moe_combine",
+        "bi_moe_topk_device",
+        "bi_moe_combine_device",
+        "bi_expert_gate_up_batch_indexed",
+        "bi_expert_down_batch_indexed",
     };
-    CUfunction *slots[22] = {
+    CUfunction *slots[26] = {
         &bi_cuda_state.gemv,
         &bi_cuda_state.matmul,
         &bi_cuda_state.quant_gemv,
@@ -1702,8 +2098,12 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         &bi_cuda_state.hc_read_up,
         &bi_cuda_state.moe_shared_act,
         &bi_cuda_state.moe_combine,
+        &bi_cuda_state.moe_topk_device,
+        &bi_cuda_state.moe_combine_device,
+        &bi_cuda_state.expert_gate_up_indexed,
+        &bi_cuda_state.expert_down_indexed,
     };
-    for (int i = 0; i < 22; ++i) {
+    for (int i = 0; i < 26; ++i) {
         result = cuModuleGetFunction(slots[i], bi_cuda_state.module, names[i]);
         if (result != CUDA_SUCCESS) {
             int failure = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, names[i], result);
@@ -2761,6 +3161,269 @@ extern "C" int bi_cuda_moe_step_device(
     copy_result = cuMemcpyDtoH(out, d_combined, (size_t)hidden * sizeof(float));
     if (copy_result != CUDA_SUCCESS) {
         return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(moe out)", copy_result);
+    }
+    return BI_LAUNCH_OK;
+}
+
+// Number of int words of dynamic shared memory the device top-k kernel needs
+// for `num_experts` logits, `top_k` selected ids and the warp reduction slots.
+static size_t bi_moe_topk_shared_bytes(int num_experts, int top_k) {
+    return ((size_t)num_experts + (size_t)((num_experts + 31) / 32) + (size_t)top_k + 64) * sizeof(int);
+}
+
+// Diagnostic / test ABI: run only the device top-k + weight kernel over
+// `logits_handle` with the per-layer handle table `handle_table_handle`
+// (layout: gate[router_rows] | up[router_rows] | down[router_rows] u64), then
+// copy ids/weights/status back. Used to verify parity with the host route and
+// to validate the tie-break / both weight formulas independently of the step.
+extern "C" int bi_cuda_moe_topk_device(
+    unsigned long long logits_handle, int num_experts, int top_k,
+    int normalize_weights, float expert_weight_scale,
+    unsigned long long handle_table_handle,
+    int *ids_out, float *weights_out, unsigned int *status_out,
+    char *errbuf, size_t errlen) {
+    if (bi_cuda_state.moe_topk_device == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA MoE top-k kernel is not loaded");
+    }
+    if (logits_handle == 0 || handle_table_handle == 0 || ids_out == nullptr ||
+        weights_out == nullptr || status_out == nullptr || num_experts <= 0 ||
+        num_experts > BI_MOE_MAX_ROUTER_EXPERTS || top_k <= 0 || top_k > BI_MOE_MAX_TOP_K ||
+        top_k > num_experts || !(expert_weight_scale >= -1e30f) || !(expert_weight_scale <= 1e30f)) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_moe_topk_device: invalid arguments");
+    }
+    size_t shared_bytes = bi_moe_topk_shared_bytes(num_experts, top_k);
+    if (shared_bytes > 48 * 1024) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_moe_topk_device: shared memory exceeds 48 KiB");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    CUdeviceptr d_logits = (CUdeviceptr)logits_handle;
+    CUdeviceptr d_table = (CUdeviceptr)handle_table_handle;
+    CUdeviceptr d_gate_table = d_table;
+    CUdeviceptr d_up_table = d_table + (size_t)num_experts * sizeof(unsigned long long);
+    CUdeviceptr d_down_table = d_up_table + (size_t)num_experts * sizeof(unsigned long long);
+    // Scratch for ids/weights/status: the module scratch buffers are not
+    // needed by the kernel itself; allocate tiny private device slots instead
+    // so the call does not disturb the module scratch.
+    CUdeviceptr d_ids = 0, d_weights = 0, d_status = 0;
+    int alloc_status = bi_cuda_alloc_device(&d_ids, (size_t)top_k * sizeof(int), "cuMemAlloc(moe topk ids)", errbuf, errlen);
+    if (alloc_status != BI_LAUNCH_OK) return alloc_status;
+    alloc_status = bi_cuda_alloc_device(&d_weights, (size_t)top_k * sizeof(float), "cuMemAlloc(moe topk weights)", errbuf, errlen);
+    if (alloc_status != BI_LAUNCH_OK) { cuMemFree(d_ids); return alloc_status; }
+    alloc_status = bi_cuda_alloc_device(&d_status, sizeof(unsigned int), "cuMemAlloc(moe topk status)", errbuf, errlen);
+    if (alloc_status != BI_LAUNCH_OK) { cuMemFree(d_ids); cuMemFree(d_weights); return alloc_status; }
+    void *params[] = {&d_logits, &num_experts, &top_k, &normalize_weights, &expert_weight_scale,
+                      &d_gate_table, &d_up_table, &d_down_table, &d_ids, &d_weights, &d_status};
+    CUresult result = cuLaunchKernel(bi_cuda_state.moe_topk_device, 1, 1, 1,
+                                     BI_MOE_TOPK_THREADS, 1, 1, shared_bytes, nullptr, params, nullptr);
+    int status = BI_LAUNCH_OK;
+    if (result != CUDA_SUCCESS) {
+        status = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe topk)", result);
+    } else {
+        CUresult sync_result = cuCtxSynchronize();
+        if (sync_result != CUDA_SUCCESS) {
+            status = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(moe topk)", sync_result);
+        } else {
+            CUresult copy_result = cuMemcpyDtoH(ids_out, d_ids, (size_t)top_k * sizeof(int));
+            if (copy_result == CUDA_SUCCESS) copy_result = cuMemcpyDtoH(weights_out, d_weights, (size_t)top_k * sizeof(float));
+            if (copy_result == CUDA_SUCCESS) copy_result = cuMemcpyDtoH(status_out, d_status, sizeof(unsigned int));
+            if (copy_result != CUDA_SUCCESS) {
+                status = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(moe topk)", copy_result);
+            }
+        }
+    }
+    cuMemFree(d_ids);
+    cuMemFree(d_weights);
+    cuMemFree(d_status);
+    return status;
+}
+
+// Single-token MoE device chain, fully device-resident route + step (one
+// synchronize per layer). Sequence on the legacy default stream:
+//   1. H2D input into input_handle;
+//   2. quad GEMV [router logits | shared gate | shared up] into proj_handle;
+//   3. bi_moe_topk_device over the router logits: top-k ids + final weights,
+//      and the handle-table validity check for every selected expert;
+//   4. shared activation + shared down (same kernels as bi_cuda_moe_step_device);
+//   5. indexed routed gate/up + down: the kernels read the ids and the
+//      per-layer handle table from device memory (no host top-k, no handle
+//      array upload per call);
+//   6. combine with the device weights;
+//   7. one cuCtxSynchronize, then D2H out + ids + weights + status.
+// When the top-k selected an expert without a resident handle (status 1) the
+// indexed kernels skip their work; the caller uploads those experts and uses
+// bi_cuda_moe_step_device with the returned ids/weights (2nd sync, same cost
+// as the previous host-top-k chain). Status 2 means non-finite logits.
+extern "C" int bi_cuda_moe_step_device_indirect(
+    const float *input, unsigned long long input_handle,
+    unsigned long long router_handle, int router_rows,
+    unsigned long long shared_gate_handle, unsigned long long shared_up_handle,
+    int shared_rows, unsigned long long proj_handle,
+    unsigned long long handle_table_handle,
+    int top_k, int normalize_top_k_weights, float expert_weight_scale,
+    int hidden, int intermediate,
+    int gu_blocks_per_row, int gu_block_bytes, int gu_dtype, int gu_block_elements,
+    int down_blocks_per_row, int down_block_bytes, int down_dtype, int down_block_elements,
+    unsigned long long shared_down_handle, int has_shared_scale, float shared_scale,
+    unsigned long long ids_handle, unsigned long long weights_handle, unsigned long long status_handle,
+    unsigned long long intermediate_handle, unsigned long long expert_out_handle,
+    unsigned long long shared_act_handle, unsigned long long shared_out_handle,
+    unsigned long long combined_handle,
+    float *out, int *ids_out, float *weights_out, unsigned int *status_out,
+    char *errbuf, size_t errlen) {
+    if (bi_cuda_state.gemv == nullptr || bi_cuda_state.gemv_quad == nullptr ||
+        bi_cuda_state.moe_topk_device == nullptr || bi_cuda_state.moe_shared_act == nullptr ||
+        bi_cuda_state.moe_combine_device == nullptr || bi_cuda_state.expert_gate_up_indexed == nullptr ||
+        bi_cuda_state.expert_down_indexed == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA MoE indirect-step kernels are not loaded");
+    }
+    if (input == nullptr || input_handle == 0 || router_handle == 0 || shared_gate_handle == 0 ||
+        shared_up_handle == 0 || proj_handle == 0 || handle_table_handle == 0 ||
+        shared_down_handle == 0 || ids_handle == 0 || weights_handle == 0 || status_handle == 0 ||
+        intermediate_handle == 0 || expert_out_handle == 0 || shared_act_handle == 0 ||
+        shared_out_handle == 0 || combined_handle == 0 || out == nullptr || ids_out == nullptr ||
+        weights_out == nullptr || status_out == nullptr || router_rows <= 0 ||
+        router_rows > BI_MOE_MAX_ROUTER_EXPERTS || shared_rows <= 0 || hidden <= 0 || intermediate <= 0 ||
+        top_k <= 0 || top_k > BI_MOE_MAX_TOP_K || top_k > router_rows ||
+        (normalize_top_k_weights != 0 && normalize_top_k_weights != 1) ||
+        !(expert_weight_scale >= -1e30f) || !(expert_weight_scale <= 1e30f)) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_moe_step_device_indirect: invalid arguments");
+    }
+    if (shared_rows != intermediate) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_moe_step_device_indirect: shared rows must equal intermediate");
+    }
+    switch (gu_dtype) {
+        case 18: case 20: case 21: case 22: case 23: case 42: break;
+        default: return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_moe_step_device_indirect: unsupported gate/up dtype");
+    }
+    switch (down_dtype) {
+        case 18: case 20: case 21: case 22: case 23: case 42: break;
+        default: return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_moe_step_device_indirect: unsupported down dtype");
+    }
+    if (hidden % gu_block_elements != 0 || intermediate % down_block_elements != 0 ||
+        gu_blocks_per_row != hidden / gu_block_elements ||
+        down_blocks_per_row != intermediate / down_block_elements ||
+        gu_block_elements > 256 || 256 % gu_block_elements != 0 ||
+        down_block_elements > 256 || 256 % down_block_elements != 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_moe_step_device_indirect: block geometry does not match shape");
+    }
+    size_t topk_shared_bytes = bi_moe_topk_shared_bytes(router_rows, top_k);
+    if (topk_shared_bytes > 48 * 1024) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_moe_step_device_indirect: top-k shared memory exceeds 48 KiB");
+    }
+    const long long total_rows = (long long)router_rows + 2LL * (long long)shared_rows;
+    const long long gate_up_blocks = (long long)top_k * (long long)intermediate;
+    const long long down_blocks = (long long)top_k * (long long)hidden;
+    if (total_rows > 2147483647LL || gate_up_blocks > 2147483647LL || down_blocks > 2147483647LL) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_moe_step_device_indirect: launch grid exceeds CUDA limits");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    CUdeviceptr d_input = (CUdeviceptr)input_handle;
+    CUresult result = cuMemcpyHtoD(d_input, input, (size_t)hidden * sizeof(float));
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(moe indirect input)", result);
+    }
+    // 1. Router + shared gate/up projection (same quad GEMV as the route step).
+    {
+        CUdeviceptr d_router = (CUdeviceptr)router_handle;
+        CUdeviceptr d_gate = (CUdeviceptr)shared_gate_handle;
+        CUdeviceptr d_up = (CUdeviceptr)shared_up_handle;
+        CUdeviceptr d_zero = 0;
+        CUdeviceptr d_out = (CUdeviceptr)proj_handle;
+        int rows_a = router_rows;
+        int rows_b = intermediate;
+        int rows_c = intermediate;
+        int rows_d = 0;
+        void *params[] = {&d_router, &d_gate, &d_up, &d_zero, &d_input, &d_out,
+                          &rows_a, &rows_b, &rows_c, &rows_d, &hidden};
+        result = cuLaunchKernel(bi_cuda_state.gemv_quad, (unsigned int)total_rows, 1, 1,
+                                256, 1, 1, 256 * sizeof(float), nullptr, params, nullptr);
+        if (result != CUDA_SUCCESS) {
+            return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe indirect route gemv)", result);
+        }
+    }
+    CUdeviceptr d_proj = (CUdeviceptr)proj_handle;
+    CUdeviceptr d_router_logits = d_proj;
+    CUdeviceptr d_shared_gate = d_proj + (size_t)router_rows * sizeof(float);
+    CUdeviceptr d_shared_up = d_shared_gate + (size_t)intermediate * sizeof(float);
+    CUdeviceptr d_table = (CUdeviceptr)handle_table_handle;
+    CUdeviceptr d_gate_table = d_table;
+    CUdeviceptr d_up_table = d_table + (size_t)router_rows * sizeof(unsigned long long);
+    CUdeviceptr d_down_table = d_up_table + (size_t)router_rows * sizeof(unsigned long long);
+    CUdeviceptr d_ids = (CUdeviceptr)ids_handle;
+    CUdeviceptr d_weights = (CUdeviceptr)weights_handle;
+    CUdeviceptr d_status = (CUdeviceptr)status_handle;
+    // 2. Device top-k + weights (+ handle-residency check).
+    void *topk_params[] = {&d_router_logits, &router_rows, &top_k, &normalize_top_k_weights,
+                           &expert_weight_scale, &d_gate_table, &d_up_table, &d_down_table,
+                           &d_ids, &d_weights, &d_status};
+    result = cuLaunchKernel(bi_cuda_state.moe_topk_device, 1, 1, 1,
+                            BI_MOE_TOPK_THREADS, 1, 1, topk_shared_bytes, nullptr, topk_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe topk)", result);
+    }
+    // 3. Shared activation + shared down.
+    CUdeviceptr d_shared_down = (CUdeviceptr)shared_down_handle;
+    CUdeviceptr d_intermediate = (CUdeviceptr)intermediate_handle;
+    CUdeviceptr d_expert_out = (CUdeviceptr)expert_out_handle;
+    CUdeviceptr d_shared_act = (CUdeviceptr)shared_act_handle;
+    CUdeviceptr d_shared_out = (CUdeviceptr)shared_out_handle;
+    CUdeviceptr d_combined = (CUdeviceptr)combined_handle;
+    void *act_params[] = {&d_shared_gate, &d_shared_up, &d_shared_act, &intermediate};
+    result = cuLaunchKernel(bi_cuda_state.moe_shared_act,
+                            (unsigned int)(((long long)intermediate + 255) / 256), 1, 1,
+                            256, 1, 1, 0, nullptr, act_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe indirect shared act)", result);
+    }
+    void *shared_down_params[] = {&d_shared_down, &d_shared_act, &d_shared_out, &hidden, &intermediate};
+    result = cuLaunchKernel(bi_cuda_state.gemv, (unsigned int)hidden, 1, 1,
+                            256, 1, 1, 256 * sizeof(float), nullptr, shared_down_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe indirect shared down)", result);
+    }
+    // 4. Routed experts through the per-layer handle table + device ids.
+    void *gate_up_params[] = {&d_gate_table, &d_up_table, &d_ids, &d_status, &top_k,
+                              &d_input, &d_intermediate, &hidden, &intermediate,
+                              &gu_blocks_per_row, &gu_block_bytes, &gu_dtype, &gu_block_elements};
+    result = cuLaunchKernel(bi_cuda_state.expert_gate_up_indexed, (unsigned int)gate_up_blocks, 1, 1,
+                            256, 1, 1, 2 * 256 * sizeof(float), nullptr, gate_up_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe indirect expert gate_up)", result);
+    }
+    void *down_params[] = {&d_down_table, &d_ids, &d_status, &top_k, &d_intermediate, &d_expert_out,
+                           &hidden, &intermediate, &down_blocks_per_row, &down_block_bytes,
+                           &down_dtype, &down_block_elements};
+    result = cuLaunchKernel(bi_cuda_state.expert_down_indexed, (unsigned int)down_blocks, 1, 1,
+                            256, 1, 1, 256 * sizeof(float), nullptr, down_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe indirect expert down)", result);
+    }
+    // 5. Combine with the device weights.
+    void *combine_params[] = {&d_expert_out, &d_shared_out, &d_weights, &top_k, &hidden,
+                              &shared_scale, &has_shared_scale, &d_combined};
+    result = cuLaunchKernel(bi_cuda_state.moe_combine_device,
+                            (unsigned int)(((long long)hidden + 255) / 256), 1, 1,
+                            256, 1, 1, 0, nullptr, combine_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(moe indirect combine)", result);
+    }
+    // 6. Single synchronize, then copy the results back.
+    CUresult sync_result = cuCtxSynchronize();
+    if (sync_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(moe indirect step)", sync_result);
+    }
+    result = cuMemcpyDtoH(out, d_combined, (size_t)hidden * sizeof(float));
+    if (result == CUDA_SUCCESS) result = cuMemcpyDtoH(ids_out, d_ids, (size_t)top_k * sizeof(int));
+    if (result == CUDA_SUCCESS) result = cuMemcpyDtoH(weights_out, d_weights, (size_t)top_k * sizeof(float));
+    if (result == CUDA_SUCCESS) result = cuMemcpyDtoH(status_out, d_status, sizeof(unsigned int));
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(moe indirect out)", result);
     }
     return BI_LAUNCH_OK;
 }
