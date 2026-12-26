@@ -91,6 +91,43 @@ extern "C" __global__ void bi_gemv_f32_dual(
     }
 }
 
+// Multi-token dense F32 GEMV (prefill batching): vectors is [tokens, cols]
+// row-major, out is [tokens, rows] token-major. grid = tokens * rows, one
+// block per (token, row), 256 threads, same reduction order as bi_gemv_f32.
+extern "C" __global__ void bi_gemv_f32_multi(
+    const float *matrix,
+    const float *vectors,
+    float *out,
+    int tokens,
+    int rows,
+    int cols)
+{
+    int block = blockIdx.x;
+    int token = block / rows;
+    int row = block - token * rows;
+    if (token >= tokens || row >= rows) {
+        return;
+    }
+    const float *row_values = matrix + (long long)row * cols;
+    const float *vector = vectors + (long long)token * cols;
+    float local = 0.0f;
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+        local += row_values[col] * vector[col];
+    }
+    extern __shared__ float shared[];
+    shared[threadIdx.x] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            shared[threadIdx.x] += shared[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[(long long)token * rows + row] = shared[0];
+    }
+}
+
 extern "C" __global__ void bi_matmul_f32(
     const float *lhs,
     const float *rhs,
@@ -822,6 +859,7 @@ struct BiCudaState {
     CUmodule module;
     CUfunction gemv;
     CUfunction gemv_dual;
+    CUfunction gemv_multi;
     CUfunction matmul;
     CUfunction quant_gemv;
     CUfunction expert_gate_up;
@@ -989,7 +1027,7 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         bi_cuda_unload_module();
         return failure;
     }
-    const char *names[11] = {
+    const char *names[12] = {
         "bi_gemv_f32",
         "bi_matmul_f32",
         "bi_gemv_quant_raw",
@@ -1001,8 +1039,9 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         "bi_rmsnorm_f32",
         "bi_gdn_update",
         "bi_gemv_f32_dual",
+        "bi_gemv_f32_multi",
     };
-    CUfunction *slots[11] = {
+    CUfunction *slots[12] = {
         &bi_cuda_state.gemv,
         &bi_cuda_state.matmul,
         &bi_cuda_state.quant_gemv,
@@ -1014,8 +1053,9 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         &bi_cuda_state.rmsnorm,
         &bi_cuda_state.gdn_update,
         &bi_cuda_state.gemv_dual,
+        &bi_cuda_state.gemv_multi,
     };
-    for (int i = 0; i < 11; ++i) {
+    for (int i = 0; i < 12; ++i) {
         result = cuModuleGetFunction(slots[i], bi_cuda_state.module, names[i]);
         if (result != CUDA_SUCCESS) {
             int failure = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, names[i], result);
@@ -1289,6 +1329,41 @@ extern "C" int bi_cuda_gemv_f32_dual_device(
     if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(dual out a)", copy_result);
     copy_result = cuMemcpyDtoH(out_b, d_out + a_out_bytes, b_out_bytes);
     if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(dual out b)", copy_result);
+    return BI_LAUNCH_OK;
+}
+
+extern "C" int bi_cuda_gemv_f32_multi_device(
+    unsigned long long matrix, const float *vectors, float *out,
+    int tokens, int rows, int cols, char *errbuf, size_t errlen) {
+    if (bi_cuda_state.gemv_multi == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA gemv_f32_multi is not loaded");
+    }
+    if (matrix == 0 || vectors == nullptr || out == nullptr || tokens <= 0 || rows <= 0 || cols <= 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_gemv_f32_multi_device: invalid arguments");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    const size_t vector_bytes = (size_t)tokens * (size_t)cols * sizeof(float);
+    const size_t out_bytes = (size_t)tokens * (size_t)rows * sizeof(float);
+    int status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_in, &bi_cuda_state.scratch_in_bytes, vector_bytes, "scratch multi f32 vectors", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_out, &bi_cuda_state.scratch_out_bytes, out_bytes, "scratch multi f32 out", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    CUdeviceptr d_vector = bi_cuda_state.scratch_in;
+    CUdeviceptr d_out = bi_cuda_state.scratch_out;
+    CUdeviceptr d_matrix = (CUdeviceptr)matrix;
+    CUresult copy_result = cuMemcpyHtoD(d_vector, vectors, vector_bytes);
+    if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(multi f32 vectors)", copy_result);
+    void *params[] = {&d_matrix, &d_vector, &d_out, &tokens, &rows, &cols};
+    CUresult result = cuLaunchKernel(bi_cuda_state.gemv_multi, (unsigned int)((long long)tokens * (long long)rows), 1, 1,
+                                     256, 1, 1, 256 * sizeof(float), nullptr, params, nullptr);
+    if (result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(multi gemv)", result);
+    CUresult sync_result = cuCtxSynchronize();
+    if (sync_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(multi gemv)", sync_result);
+    copy_result = cuMemcpyDtoH(out, d_out, out_bytes);
+    if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(multi out)", copy_result);
     return BI_LAUNCH_OK;
 }
 

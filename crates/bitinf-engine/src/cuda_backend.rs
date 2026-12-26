@@ -119,6 +119,7 @@ pub const CUDA_LAUNCHER_SYMBOLS: &[&str] = &[
     "bi_cuda_gdn_update_device",
     "bi_cuda_gdn_state_download",
     "bi_cuda_gemv_f32_dual_device",
+    "bi_cuda_gemv_f32_multi_device",
 ];
 
 /// Typed failure of CUDA probing, validation, or device execution.
@@ -529,6 +530,16 @@ struct CudaLaunchFns {
         *mut c_char,
         usize,
     ) -> c_int,
+    gemv_f32_multi_device: unsafe extern "C" fn(
+        u64,
+        *const f32,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        *mut c_char,
+        usize,
+    ) -> c_int,
     softmax_f32: unsafe extern "C" fn(*const f32, *mut f32, c_int, *mut c_char, usize) -> c_int,
     attention_f32: unsafe extern "C" fn(
         *const f32,
@@ -737,6 +748,7 @@ impl CudaDynamicRuntime {
                 gdn_update_device: library.symbol("bi_cuda_gdn_update_device")?,
                 gdn_state_download: library.symbol("bi_cuda_gdn_state_download")?,
                 gemv_f32_dual_device: library.symbol("bi_cuda_gemv_f32_dual_device")?,
+                gemv_f32_multi_device: library.symbol("bi_cuda_gemv_f32_multi_device")?,
             }
         })
     }
@@ -1312,6 +1324,60 @@ impl CudaDynamicRuntime {
         Ok((out_a, out_b))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_f32_multi_device(
+        &self,
+        handle: u64,
+        vectors: &[f32],
+        tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        let tokens_i = c_int::try_from(tokens).map_err(|_| {
+            CudaError::shape("gemv_f32_multi_device", "tokens exceeds i32".to_string())
+        })?;
+        let rows_i = c_int::try_from(rows).map_err(|_| {
+            CudaError::shape("gemv_f32_multi_device", "rows exceeds i32".to_string())
+        })?;
+        let cols_i = c_int::try_from(cols).map_err(|_| {
+            CudaError::shape("gemv_f32_multi_device", "cols exceeds i32".to_string())
+        })?;
+        let expected = tokens.checked_mul(cols).ok_or_else(|| {
+            CudaError::shape("gemv_f32_multi_device", "input overflow".to_string())
+        })?;
+        if vectors.len() != expected {
+            return Err(CudaError::shape(
+                "gemv_f32_multi_device",
+                format!("vectors len {} != tokens*cols {}", vectors.len(), expected),
+            ));
+        }
+        let out_len = tokens.checked_mul(rows).ok_or_else(|| {
+            CudaError::shape("gemv_f32_multi_device", "output overflow".to_string())
+        })?;
+        let mut out = vec![0.0f32; out_len];
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.gemv_f32_multi_device)(
+                handle,
+                vectors.as_ptr(),
+                out.as_mut_ptr(),
+                tokens_i,
+                rows_i,
+                cols_i,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(
+                "gemv_f32_multi_device",
+                code,
+                &error_buffer,
+            ));
+        }
+        Ok(out)
+    }
+
     fn rms_norm_f32(&self, input: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, CudaError> {
         let n = c_int::try_from(input.len()).map_err(|_| {
             CudaError::shape("rms_norm_f32", format!("n {} exceeds i32", input.len()))
@@ -1430,6 +1496,17 @@ impl CudaDynamicRuntime {
         _cols: usize,
     ) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
         Err(Self::unavailable("gemv_f32_dual_device"))
+    }
+
+    fn gemv_f32_multi_device(
+        &self,
+        _handle: u64,
+        _vectors: &[f32],
+        _tokens: usize,
+        _rows: usize,
+        _cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(Self::unavailable("gemv_f32_multi_device"))
     }
 
     fn rms_norm_f32(
@@ -1870,6 +1947,27 @@ impl CudaBackend {
     ) -> Result<Vec<f32>, CudaError> {
         match self.device.as_ref() {
             Some(device) => device.gemv_f32_device(handle, vector, rows, cols),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Multi-token dense F32 GEMV: `vectors` is `[tokens, cols]` and the
+    /// result is `[tokens, rows]` (token-major) in one launch/sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_f32_multi_device(
+        &self,
+        handle: u64,
+        vectors: &[f32],
+        tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device
+                .runtime
+                .gemv_f32_multi_device(handle, vectors, tokens, rows, cols),
             None => Err(CudaError::Unavailable {
                 detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
             }),

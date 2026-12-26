@@ -113,6 +113,17 @@ fn main() {
             }
             _ => println!("gemv f32 dual upload error"),
         }
+        let vectors_multi = [1.0f32, 1.0, 1.0, 0.0];
+        match backend.upload_raw(matrix_bytes) {
+            Ok(handle) => {
+                match backend.gemv_f32_multi_device(handle, &vectors_multi, 2, 3, 2) {
+                    Ok(values) => println!("gemv f32 multi device: {values:?}"),
+                    Err(error) => println!("gemv f32 multi device error: {error}"),
+                }
+                let _ = backend.free_raw(handle);
+            }
+            Err(error) => println!("gemv f32 multi upload error: {error}"),
+        }
         let mut state = vec![0.0f32; 2 * 2 * 2];
         let q = [1.0f32, 0.0];
         let k = [1.0f32, 0.0];
