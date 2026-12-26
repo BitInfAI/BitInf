@@ -3651,13 +3651,85 @@ pub struct GatedResidualRead {
 /// default-contract approximation: `xn` and the low-rank activation are rounded
 /// to BF16 between stages while reductions stay F32. Results approximate, and
 /// are not claimed bit-identical to, the CUDA BF16 kernel path.
-#[derive(Debug, Clone, PartialEq)]
 pub struct GatedResidual {
     config: GatedResidualConfig,
     norm: Vec<f32>,
     down: Matrix,
     up: Matrix,
     inject: Option<Matrix>,
+    /// Lazily built `Linear` views of the dense projection weights, used only
+    /// by [`Self::read_batch`] to call `Linear::gpu_forward_dense_multi` without
+    /// re-uploading the weights on every batch. They carry no per-token state.
+    down_linear: OnceLock<Linear>,
+    up_linear: OnceLock<Linear>,
+    inject_linear: OnceLock<Linear>,
+}
+
+impl Clone for GatedResidual {
+    fn clone(&self) -> Self {
+        fn clone_linear(slot: &OnceLock<Linear>) -> OnceLock<Linear> {
+            let cloned = OnceLock::new();
+            if let Some(linear) = slot.get() {
+                let _ = cloned.set(linear.clone());
+            }
+            cloned
+        }
+        Self {
+            config: self.config,
+            norm: self.norm.clone(),
+            down: self.down.clone(),
+            up: self.up.clone(),
+            inject: self.inject.clone(),
+            down_linear: clone_linear(&self.down_linear),
+            up_linear: clone_linear(&self.up_linear),
+            inject_linear: clone_linear(&self.inject_linear),
+        }
+    }
+}
+
+impl PartialEq for GatedResidual {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self.norm == other.norm
+            && self.down == other.down
+            && self.up == other.up
+            && self.inject == other.inject
+    }
+}
+
+impl fmt::Debug for GatedResidual {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GatedResidual")
+            .field("config", &self.config)
+            .field("norm", &self.norm)
+            .field("down", &self.down)
+            .field("up", &self.up)
+            .field("inject", &self.inject)
+            .finish()
+    }
+}
+
+/// Return a cached dense `Linear` view of `matrix` for batched GPU projections.
+fn cached_linear_view<'a>(
+    slot: &'a OnceLock<Linear>,
+    matrix: &Matrix,
+    operation: &'static str,
+) -> Option<&'a Linear> {
+    if let Some(linear) = slot.get() {
+        return Some(linear);
+    }
+    let linear = match Linear::new(matrix.clone(), None) {
+        Ok(linear) => linear,
+        Err(error) => {
+            eprintln!("bitinf: GatedResidual batched projection fallback ({operation}): {error}");
+            return None;
+        }
+    };
+    // Another thread may have initialized the view concurrently; `slot.get`
+    // then returns that thread's view and ours is dropped.
+    let _ = slot.set(linear);
+    slot.get()
 }
 
 impl GatedResidual {
@@ -3718,6 +3790,9 @@ impl GatedResidual {
             down,
             up,
             inject,
+            down_linear: OnceLock::new(),
+            up_linear: OnceLock::new(),
+            inject_linear: OnceLock::new(),
         })
     }
 
@@ -4011,6 +4086,160 @@ impl GatedResidual {
             }
         }
         Ok(output)
+    }
+
+    /// Batched [`Self::read`] over one residual stack per token.
+    ///
+    /// Every token follows the layout and activation contract of
+    /// [`Self::read`] (grouped RMSNorm, BF16 rounding when enabled, SiLU
+    /// low-rank activation, stream-mean gating, inject projection). The dense
+    /// `down`, `up`, and `inject` projections are each submitted once for all
+    /// tokens through [`Linear::gpu_forward_dense_multi`]. If the GPU path is
+    /// unavailable, any projection returns `None`, or a projection result has
+    /// an unexpected shape, the whole batch falls back to per-token
+    /// [`Self::read`].
+    ///
+    /// No per-token state is retained between calls; an empty batch yields an
+    /// empty result.
+    pub fn read_batch(
+        &self,
+        residuals: &[Vec<f32>],
+    ) -> Result<Vec<GatedResidualRead>, Qwen4ForwardError> {
+        if residuals.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.try_read_batch(residuals) {
+            Some(reads) => Ok(reads),
+            None => residuals
+                .iter()
+                .map(|residual| self.read(residual))
+                .collect(),
+        }
+    }
+
+    /// The multi-token projection path of [`Self::read_batch`]. Returns `None`
+    /// whenever the caller must fall back to per-token [`Self::read`].
+    fn try_read_batch(&self, residuals: &[Vec<f32>]) -> Option<Vec<GatedResidualRead>> {
+        // `gpu_forward_dense_multi` only runs on the CUDA backend. Check it
+        // before materializing the cached `Linear` views so a CPU-only run
+        // falls back without cloning the projection weights.
+        crate::cuda_backend::global_gpu_backend()?;
+        let config = self.config;
+        let hc = config.num_streams;
+        let hidden_size = config.hidden_size;
+        let hc_dim = hc * hidden_size;
+        let tokens = residuals.len();
+        if residuals.iter().any(|residual| residual.len() != hc_dim) {
+            return None;
+        }
+        let mut normalized_tokens = Vec::with_capacity(tokens);
+        let mut activation_tokens = Vec::with_capacity(tokens);
+        for residual in residuals {
+            let mut normalized = vec![0.0f32; hc_dim];
+            for stream in 0..hc {
+                let base = stream * hidden_size;
+                let mut sum_sq = 0.0f32;
+                for value in &residual[base..base + hidden_size] {
+                    sum_sq += value * value;
+                }
+                let scale = 1.0f32 / (sum_sq / hidden_size as f32 + config.rms_eps).sqrt();
+                for index in 0..hidden_size {
+                    normalized[base + index] =
+                        residual[base + index] * scale * self.norm[base + index];
+                }
+            }
+            let activation: Vec<f32> = if config.bf16_activations {
+                normalized.iter().map(|&value| round_bf16(value)).collect()
+            } else {
+                normalized.clone()
+            };
+            normalized_tokens.push(normalized);
+            activation_tokens.push(activation);
+        }
+        let down_linear = cached_linear_view(&self.down_linear, &self.down, "down")?;
+        let down_batch = down_linear.gpu_forward_dense_multi(&activation_tokens)?;
+        if down_batch.len() != tokens || down_batch.iter().any(|row| row.len() != config.low_rank) {
+            return None;
+        }
+        let mut low_rank_tokens = Vec::with_capacity(tokens);
+        for down in &down_batch {
+            let mut low_rank_values = Vec::with_capacity(config.low_rank);
+            for &acc in down {
+                let low_rank = silu(acc / hc as f32);
+                low_rank_values.push(if config.bf16_activations {
+                    round_bf16(low_rank)
+                } else {
+                    low_rank
+                });
+            }
+            low_rank_tokens.push(low_rank_values);
+        }
+        let up_linear = cached_linear_view(&self.up_linear, &self.up, "up")?;
+        let up_batch = up_linear.gpu_forward_dense_multi(&low_rank_tokens)?;
+        if up_batch.len() != tokens || up_batch.iter().any(|row| row.len() != hc_dim) {
+            return None;
+        }
+        let inject_batch = match &self.inject {
+            Some(inject_matrix) => {
+                let inject_linear =
+                    cached_linear_view(&self.inject_linear, inject_matrix, "inject")?;
+                let batch = inject_linear.gpu_forward_dense_multi(&activation_tokens)?;
+                if batch.len() != tokens || batch.iter().any(|row| row.len() != hc) {
+                    return None;
+                }
+                Some(batch)
+            }
+            None => None,
+        };
+        let mut reads = Vec::with_capacity(tokens);
+        for (token, normalized) in normalized_tokens.iter().enumerate() {
+            let up = &up_batch[token];
+            let mut gated = vec![0.0f32; hc_dim];
+            for index in 0..hc_dim {
+                gated[index] = normalized[index] * sigmoid(up[index]);
+            }
+            let mut mixed = vec![0.0f32; hidden_size];
+            for stream in 0..hc {
+                let base = stream * hidden_size;
+                for index in 0..hidden_size {
+                    mixed[index] += gated[base + index];
+                }
+            }
+            for value in &mut mixed {
+                *value /= hc as f32;
+            }
+            let inject = inject_batch.as_ref().map(|batch| batch[token].clone());
+            reads.push(GatedResidualRead { mixed, inject });
+        }
+        Some(reads)
+    }
+
+    /// Batched [`Self::write`] over one residual stack, mixer output, and
+    /// inject vector per token. `write` has no dense projections, so the
+    /// per-token gate update is applied independently to every token.
+    pub fn write_batch(
+        &self,
+        residuals: &[Vec<f32>],
+        mixer_outputs: &[Vec<f32>],
+        injects: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
+        if residuals.len() != mixer_outputs.len() || residuals.len() != injects.len() {
+            return Err(Qwen4ForwardError::InvalidConfig {
+                operation: "GatedResidual::write_batch",
+                message: format!(
+                    "expected matching batch lengths, got residuals {}, mixer_outputs {}, injects {}",
+                    residuals.len(),
+                    mixer_outputs.len(),
+                    injects.len()
+                ),
+            });
+        }
+        residuals
+            .iter()
+            .zip(mixer_outputs)
+            .zip(injects)
+            .map(|((residual, mixer_output), inject)| self.write(residual, mixer_output, inject))
+            .collect()
     }
 }
 
@@ -8454,6 +8683,168 @@ mod tests {
         assert_close(&inject, &INJECT, 5e-5, "BF16 GR inject");
         let written = gr.write(&residual, &block, &inject).expect("BF16 GR write");
         assert_close(&written, &WRITTEN, 5e-5, "BF16 GR write");
+    }
+
+    #[test]
+    fn gated_residual_batch_read_write_matches_per_token() {
+        const STREAMS: usize = 2;
+        const HIDDEN: usize = 3;
+        const RANK: usize = 2;
+        let matrix = |rows: usize, cols: usize, seed: f32| {
+            Matrix::new(
+                rows,
+                cols,
+                (0..rows * cols)
+                    .map(|index| ((index as f32) * 0.37 + seed).sin() * 0.6)
+                    .collect(),
+            )
+            .expect("synthetic projection")
+        };
+        let norm: Vec<f32> = (0..STREAMS * HIDDEN)
+            .map(|index| 0.75 + (index % 5) as f32 * 0.1)
+            .collect();
+        let gr = GatedResidual::new(
+            GatedResidualConfig {
+                num_streams: STREAMS,
+                hidden_size: HIDDEN,
+                low_rank: RANK,
+                rms_eps: 1e-5,
+                bf16_activations: false,
+            },
+            norm,
+            matrix(RANK, STREAMS * HIDDEN, 0.3),
+            matrix(STREAMS * HIDDEN, RANK, 1.1),
+            Some(matrix(STREAMS, STREAMS * HIDDEN, 2.4)),
+        )
+        .expect("synthetic GatedResidual");
+        let residuals: Vec<Vec<f32>> = (0..3)
+            .map(|token| {
+                (0..STREAMS * HIDDEN)
+                    .map(|index| ((token * 7 + index * 3) as f32 * 0.21).cos() * 0.8)
+                    .collect()
+            })
+            .collect();
+        let mixer_outputs: Vec<Vec<f32>> = (0..3)
+            .map(|token| {
+                (0..HIDDEN)
+                    .map(|index| ((token * 5 + index) as f32 * 0.31).sin() * 0.5)
+                    .collect()
+            })
+            .collect();
+        let injects: Vec<Vec<f32>> = (0..3)
+            .map(|token| {
+                (0..STREAMS)
+                    .map(|stream| ((token * 3 + stream) as f32 * 0.17).cos())
+                    .collect()
+            })
+            .collect();
+        let residuals_before = residuals.clone();
+        let mixer_outputs_before = mixer_outputs.clone();
+        let injects_before = injects.clone();
+
+        let per_token_reads: Vec<GatedResidualRead> = residuals
+            .iter()
+            .map(|residual| gr.read(residual).expect("per-token read"))
+            .collect();
+        let batch_reads = gr.read_batch(&residuals).expect("batch read");
+        assert_eq!(batch_reads.len(), 3);
+        for token in 0..3 {
+            assert_slices_close(
+                &batch_reads[token].mixed,
+                &per_token_reads[token].mixed,
+                1e-5,
+                &format!("read_batch mixed token {token}"),
+            );
+            let batch_inject = batch_reads[token].inject.as_ref().expect("batch inject");
+            let token_inject = per_token_reads[token]
+                .inject
+                .as_ref()
+                .expect("per-token inject");
+            assert_slices_close(
+                batch_inject,
+                token_inject,
+                1e-5,
+                &format!("read_batch inject token {token}"),
+            );
+        }
+
+        let per_token_writes: Vec<Vec<f32>> = (0..3)
+            .map(|token| {
+                gr.write(&residuals[token], &mixer_outputs[token], &injects[token])
+                    .expect("per-token write")
+            })
+            .collect();
+        let batch_writes = gr
+            .write_batch(&residuals, &mixer_outputs, &injects)
+            .expect("batch write");
+        assert_eq!(batch_writes.len(), 3);
+        for token in 0..3 {
+            assert_slices_close(
+                &batch_writes[token],
+                &per_token_writes[token],
+                1e-5,
+                &format!("write_batch token {token}"),
+            );
+        }
+
+        // read/write are stateless: inputs are untouched and repeated calls
+        // produce identical results regardless of batching.
+        assert_eq!(residuals, residuals_before);
+        assert_eq!(mixer_outputs, mixer_outputs_before);
+        assert_eq!(injects, injects_before);
+        assert_eq!(
+            gr.read_batch(&residuals).expect("repeat batch read"),
+            batch_reads
+        );
+        assert_eq!(
+            gr.write_batch(&residuals, &mixer_outputs, &injects)
+                .expect("repeat batch write"),
+            batch_writes
+        );
+
+        // The BF16-rounded activation contract keeps the same equivalence.
+        let bf16 = gr.clone().with_bf16_activations();
+        let bf16_batch = bf16.read_batch(&residuals).expect("BF16 batch read");
+        for token in 0..3 {
+            let single = bf16.read(&residuals[token]).expect("BF16 per-token read");
+            assert_slices_close(
+                &bf16_batch[token].mixed,
+                &single.mixed,
+                1e-5,
+                &format!("BF16 read_batch mixed token {token}"),
+            );
+            assert_slices_close(
+                bf16_batch[token]
+                    .inject
+                    .as_ref()
+                    .expect("BF16 batch inject"),
+                single.inject.as_ref().expect("BF16 per-token inject"),
+                1e-5,
+                &format!("BF16 read_batch inject token {token}"),
+            );
+        }
+
+        // The inject-free final mixer layout is preserved by the batch.
+        let mixer_only = GatedResidual::new(
+            *gr.config(),
+            gr.norm.clone(),
+            gr.down.clone(),
+            gr.up.clone(),
+            None,
+        )
+        .expect("inject-free GatedResidual");
+        let mixer_reads = mixer_only.read_batch(&residuals).expect("mixer batch read");
+        assert_eq!(mixer_reads.len(), 3);
+        for (token, read) in mixer_reads.iter().enumerate() {
+            assert!(read.inject.is_none(), "mixer batch inject token {token}");
+            let single = mixer_only.read(&residuals[token]).expect("mixer read");
+            assert_slices_close(
+                &read.mixed,
+                &single.mixed,
+                1e-5,
+                &format!("mixer read_batch mixed token {token}"),
+            );
+        }
     }
 
     #[test]
