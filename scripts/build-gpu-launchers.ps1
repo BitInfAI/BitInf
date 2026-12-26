@@ -44,6 +44,7 @@ $exports = @(
     "    bi_cuda_raw_free",
     "    bi_cuda_gemv_quant_raw_device",
     "    bi_cuda_expert_fused_batch",
+    "    bi_cuda_expert_grouped_batch",
     "    bi_cuda_gemv_f32_device",
     "    bi_cuda_matmul_f32",
     "    bi_cuda_softmax_f32",

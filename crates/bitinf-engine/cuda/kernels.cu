@@ -784,6 +784,209 @@ extern "C" __global__ void bi_expert_down_batch(
     }
 }
 
+// Grouped routed-expert kernels: one block per (unique expert group, output
+// row). Every block decodes its expert row once into shared memory and reuses
+// it for each selection (token, rank) the host routed to that expert.
+//
+// `group_offsets[g]..group_offsets[g+1]` is the selection range of group g and
+// `selection_rows[s]` names the input token row read by selection s. For each
+// selection the column loop and warp/block reduction order are identical to
+// `bi_gate_up_batch_impl` / `bi_down_batch_impl` above, so the arithmetic for
+// one selection matches the per-token batch kernel exactly; only the decoded
+// weight fetch is shared between selections.
+template <int DTYPE>
+__device__ static inline void bi_gate_up_grouped_impl(
+    const unsigned long long *gate_handles,
+    const unsigned long long *up_handles,
+    const int *group_offsets,
+    const int *selection_rows,
+    const float *input,
+    float *intermediate_out,
+    int n_groups,
+    int hidden,
+    int intermediate,
+    int gu_blocks_per_row,
+    int gu_block_bytes,
+    int gu_block_elements,
+    float *shared)
+{
+    long long line = (long long)blockIdx.x;
+    if (line >= (long long)n_groups * intermediate) {
+        return;
+    }
+    int group_index = (int)(line / intermediate);
+    int row = (int)(line % intermediate);
+    const unsigned char *gate = (const unsigned char *)gate_handles[group_index];
+    const unsigned char *up = (const unsigned char *)up_handles[group_index];
+    const unsigned char *gate_row =
+        gate + (long long)row * (long long)gu_blocks_per_row * (long long)gu_block_bytes;
+    const unsigned char *up_row =
+        up + (long long)row * (long long)gu_blocks_per_row * (long long)gu_block_bytes;
+    float *shared_g = shared;
+    float *shared_u = shared + hidden;
+    float *reduce_g = shared + 2 * hidden;
+    float *reduce_u = reduce_g + blockDim.x;
+    {
+        int block_index = (int)threadIdx.x / gu_block_elements;
+        int inside = (int)threadIdx.x - block_index * gu_block_elements;
+        const int block_step = (int)blockDim.x / gu_block_elements;
+        for (int col = threadIdx.x; col < hidden; col += blockDim.x, block_index += block_step) {
+            shared_g[col] = bi_dequant_raw_value_t<DTYPE>(
+                gate_row + (long long)block_index * gu_block_bytes, inside);
+            shared_u[col] = bi_dequant_raw_value_t<DTYPE>(
+                up_row + (long long)block_index * gu_block_bytes, inside);
+        }
+    }
+    __syncthreads();
+    int start = group_offsets[group_index];
+    int end = group_offsets[group_index + 1];
+    for (int selection = start; selection < end; ++selection) {
+        const float *token_input = input + (long long)selection_rows[selection] * hidden;
+        float gate_acc = 0.0f;
+        float up_acc = 0.0f;
+        for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+            gate_acc += shared_g[col] * token_input[col];
+            up_acc += shared_u[col] * token_input[col];
+        }
+        float gate_sum = bi_warp_sum(gate_acc);
+        float up_sum = bi_warp_sum(up_acc);
+        if ((threadIdx.x & 31) == 0) {
+            reduce_g[threadIdx.x >> 5] = gate_sum;
+            reduce_u[threadIdx.x >> 5] = up_sum;
+        }
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            int warps = (int)(blockDim.x >> 5);
+            float g = (int)threadIdx.x < warps ? reduce_g[threadIdx.x] : 0.0f;
+            float u = (int)threadIdx.x < warps ? reduce_u[threadIdx.x] : 0.0f;
+            g = bi_warp_sum(g);
+            u = bi_warp_sum(u);
+            if (threadIdx.x == 0) {
+                intermediate_out[(long long)selection * intermediate + row] =
+                    (g / (1.0f + expf(-g))) * u;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE>
+__device__ static inline void bi_down_grouped_impl(
+    const unsigned long long *down_handles,
+    const int *group_offsets,
+    const float *intermediate_in,
+    float *out,
+    int n_groups,
+    int hidden,
+    int intermediate,
+    int down_blocks_per_row,
+    int down_block_bytes,
+    int down_block_elements,
+    float *shared)
+{
+    long long line = (long long)blockIdx.x;
+    if (line >= (long long)n_groups * hidden) {
+        return;
+    }
+    int group_index = (int)(line / hidden);
+    int row = (int)(line % hidden);
+    const unsigned char *down = (const unsigned char *)down_handles[group_index];
+    const unsigned char *down_row =
+        down + (long long)row * (long long)down_blocks_per_row * (long long)down_block_bytes;
+    float *shared_row = shared;
+    float *reduce = shared + intermediate;
+    {
+        int block_index = (int)threadIdx.x / down_block_elements;
+        int inside = (int)threadIdx.x - block_index * down_block_elements;
+        const int block_step = (int)blockDim.x / down_block_elements;
+        for (int col = threadIdx.x; col < intermediate; col += blockDim.x, block_index += block_step) {
+            shared_row[col] = bi_dequant_raw_value_t<DTYPE>(
+                down_row + (long long)block_index * down_block_bytes, inside);
+        }
+    }
+    __syncthreads();
+    int start = group_offsets[group_index];
+    int end = group_offsets[group_index + 1];
+    for (int selection = start; selection < end; ++selection) {
+        const float *intermediate_ptr = intermediate_in + (long long)selection * intermediate;
+        float acc = 0.0f;
+        for (int col = threadIdx.x; col < intermediate; col += blockDim.x) {
+            acc += shared_row[col] * intermediate_ptr[col];
+        }
+        float total = bi_warp_sum(acc);
+        if ((threadIdx.x & 31) == 0) {
+            reduce[threadIdx.x >> 5] = total;
+        }
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            int warps = (int)(blockDim.x >> 5);
+            float value = (int)threadIdx.x < warps ? reduce[threadIdx.x] : 0.0f;
+            value = bi_warp_sum(value);
+            if (threadIdx.x == 0) {
+                out[(long long)selection * hidden + row] = value;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// `intermediate_out` is laid out [n_selections, intermediate];
+// `input` is [n_tokens, hidden] and each selection reads row
+// `selection_rows[selection]`.
+extern "C" __global__ void bi_expert_gate_up_grouped(
+    const unsigned long long *gate_handles,
+    const unsigned long long *up_handles,
+    const int *group_offsets,
+    const int *selection_rows,
+    const float *input,
+    float *intermediate_out,
+    int n_groups,
+    int hidden,
+    int intermediate,
+    int gu_blocks_per_row,
+    int gu_block_bytes,
+    int gu_dtype,
+    int gu_block_elements)
+{
+    extern __shared__ float shared[];
+    switch (gu_dtype) {
+        case 18: bi_gate_up_grouped_impl<18>(gate_handles, up_handles, group_offsets, selection_rows, input, intermediate_out, n_groups, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 20: bi_gate_up_grouped_impl<20>(gate_handles, up_handles, group_offsets, selection_rows, input, intermediate_out, n_groups, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 21: bi_gate_up_grouped_impl<21>(gate_handles, up_handles, group_offsets, selection_rows, input, intermediate_out, n_groups, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 22: bi_gate_up_grouped_impl<22>(gate_handles, up_handles, group_offsets, selection_rows, input, intermediate_out, n_groups, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 23: bi_gate_up_grouped_impl<23>(gate_handles, up_handles, group_offsets, selection_rows, input, intermediate_out, n_groups, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        case 42: bi_gate_up_grouped_impl<42>(gate_handles, up_handles, group_offsets, selection_rows, input, intermediate_out, n_groups, hidden, intermediate, gu_blocks_per_row, gu_block_bytes, gu_block_elements, shared); break;
+        default: break;
+    }
+}
+
+// `out` is laid out [n_selections, hidden]; `intermediate_in` is
+// [n_selections, intermediate].
+extern "C" __global__ void bi_expert_down_grouped(
+    const unsigned long long *down_handles,
+    const int *group_offsets,
+    const float *intermediate_in,
+    float *out,
+    int n_groups,
+    int hidden,
+    int intermediate,
+    int down_blocks_per_row,
+    int down_block_bytes,
+    int down_dtype,
+    int down_block_elements)
+{
+    extern __shared__ float shared[];
+    switch (down_dtype) {
+        case 18: bi_down_grouped_impl<18>(down_handles, group_offsets, intermediate_in, out, n_groups, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 20: bi_down_grouped_impl<20>(down_handles, group_offsets, intermediate_in, out, n_groups, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 21: bi_down_grouped_impl<21>(down_handles, group_offsets, intermediate_in, out, n_groups, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 22: bi_down_grouped_impl<22>(down_handles, group_offsets, intermediate_in, out, n_groups, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 23: bi_down_grouped_impl<23>(down_handles, group_offsets, intermediate_in, out, n_groups, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        case 42: bi_down_grouped_impl<42>(down_handles, group_offsets, intermediate_in, out, n_groups, hidden, intermediate, down_blocks_per_row, down_block_bytes, down_block_elements, shared); break;
+        default: break;
+    }
+}
+
 extern "C" __global__ void bi_gdn_update(
     float *state,
     const float *q,
@@ -843,6 +1046,8 @@ extern "C" __global__ void bi_gdn_update(
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define BI_LAUNCH_OK 0
 #define BI_LAUNCH_ERR_INVALID -1
@@ -861,6 +1066,8 @@ struct BiCudaState {
     CUfunction quant_gemv;
     CUfunction expert_gate_up;
     CUfunction expert_down;
+    CUfunction expert_gate_up_grouped;
+    CUfunction expert_down_grouped;
     CUfunction softmax;
     CUfunction attention_scores;
     CUfunction attention_weighted;
@@ -903,6 +1110,8 @@ void bi_cuda_reset_functions() {
     bi_cuda_state.quant_gemv = nullptr;
     bi_cuda_state.expert_gate_up = nullptr;
     bi_cuda_state.expert_down = nullptr;
+    bi_cuda_state.expert_gate_up_grouped = nullptr;
+    bi_cuda_state.expert_down_grouped = nullptr;
     bi_cuda_state.softmax = nullptr;
     bi_cuda_state.attention_scores = nullptr;
     bi_cuda_state.attention_weighted = nullptr;
@@ -1024,12 +1233,14 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         bi_cuda_unload_module();
         return failure;
     }
-    const char *names[12] = {
+    const char *names[14] = {
         "bi_gemv_f32",
         "bi_matmul_f32",
         "bi_gemv_quant_raw",
         "bi_expert_gate_up_batch",
         "bi_expert_down_batch",
+        "bi_expert_gate_up_grouped",
+        "bi_expert_down_grouped",
         "bi_softmax_f32",
         "bi_attention_scores_softmax_f32",
         "bi_attention_weighted_sum_f32",
@@ -1038,12 +1249,14 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         "bi_gemv_f32_dual",
         "bi_gemv_f32_multi",
     };
-    CUfunction *slots[12] = {
+    CUfunction *slots[14] = {
         &bi_cuda_state.gemv,
         &bi_cuda_state.matmul,
         &bi_cuda_state.quant_gemv,
         &bi_cuda_state.expert_gate_up,
         &bi_cuda_state.expert_down,
+        &bi_cuda_state.expert_gate_up_grouped,
+        &bi_cuda_state.expert_down_grouped,
         &bi_cuda_state.softmax,
         &bi_cuda_state.attention_scores,
         &bi_cuda_state.attention_weighted,
@@ -1052,7 +1265,7 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         &bi_cuda_state.gemv_dual,
         &bi_cuda_state.gemv_multi,
     };
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 14; ++i) {
         result = cuModuleGetFunction(slots[i], bi_cuda_state.module, names[i]);
         if (result != CUDA_SUCCESS) {
             int failure = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, names[i], result);
@@ -1247,6 +1460,137 @@ extern "C" int bi_cuda_expert_fused_batch(
         }
     }
     cuMemFree(d_gate); cuMemFree(d_up); cuMemFree(d_down); cuMemFree(d_input); cuMemFree(d_intermediate); cuMemFree(d_out);
+    return status;
+}
+
+// Grouped routed-expert batch. `groups` are the unique experts of one layer,
+// `group_offsets[g]..group_offsets[g+1]` the selection range of group g, and
+// `selection_rows[s]` the token row read by selection s. Output is
+// [n_selections, hidden] in selection order. One launch per phase for the
+// whole batch, one block per (group, output row); each block decodes its
+// expert row into shared memory once for all selections of the group.
+extern "C" int bi_cuda_expert_grouped_batch(
+    const unsigned long long *gate_handles, const unsigned long long *up_handles,
+    const unsigned long long *down_handles, int n_groups,
+    const int *group_offsets, const int *selection_rows,
+    const float *input, int n_tokens, int n_selections,
+    float *out, int hidden, int intermediate,
+    int gu_blocks_per_row, int gu_block_bytes, int gu_dtype, int gu_block_elements,
+    int down_blocks_per_row, int down_block_bytes, int down_dtype, int down_block_elements,
+    char *errbuf, size_t errlen) {
+    if (bi_cuda_state.expert_gate_up_grouped == nullptr || bi_cuda_state.expert_down_grouped == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA grouped expert kernels are not loaded");
+    }
+    if (gate_handles == nullptr || up_handles == nullptr || down_handles == nullptr ||
+        group_offsets == nullptr || selection_rows == nullptr || input == nullptr || out == nullptr ||
+        n_groups <= 0 || n_tokens <= 0 || n_selections <= 0 || hidden <= 0 || intermediate <= 0 ||
+        gu_blocks_per_row <= 0 || gu_block_bytes <= 0 || gu_block_elements <= 0 ||
+        down_blocks_per_row <= 0 || down_block_bytes <= 0 || down_block_elements <= 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_expert_grouped_batch: invalid arguments");
+    }
+    if (group_offsets[0] != 0 || group_offsets[n_groups] != n_selections) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_expert_grouped_batch: group offsets must span all selections");
+    }
+    for (int group = 0; group < n_groups; ++group) {
+        if (group_offsets[group] > group_offsets[group + 1] || group_offsets[group] < 0) {
+            return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_expert_grouped_batch: group offsets must be monotonic");
+        }
+    }
+    for (int selection = 0; selection < n_selections; ++selection) {
+        if (selection_rows[selection] < 0 || selection_rows[selection] >= n_tokens) {
+            return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_expert_grouped_batch: selection row is out of range");
+        }
+    }
+    if (hidden % gu_block_elements != 0 || intermediate % down_block_elements != 0 ||
+        gu_blocks_per_row != hidden / gu_block_elements ||
+        down_blocks_per_row != intermediate / down_block_elements) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_expert_grouped_batch: block geometry does not match shape");
+    }
+    // The grouped kernels share one decoded row per block: gate/up hold
+    // 2*hidden floats plus two warp buffers, down holds intermediate floats
+    // plus one warp buffer. All supported devices expose at least 48 KiB of
+    // static shared memory per block; larger rows stay on the per-token path.
+    const unsigned int block_threads = 256;
+    const size_t gate_up_shared = ((size_t)2 * (size_t)hidden + 2 * (size_t)block_threads) * sizeof(float);
+    const size_t down_shared = ((size_t)intermediate + (size_t)block_threads) * sizeof(float);
+    const size_t max_shared = (size_t)48 * 1024;
+    if (gate_up_shared > max_shared || down_shared > max_shared) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_expert_grouped_batch: decoded expert row exceeds 48 KiB shared memory");
+    }
+    if (gu_block_elements > (int)block_threads || down_block_elements > (int)block_threads ||
+        (int)block_threads % gu_block_elements != 0 || (int)block_threads % down_block_elements != 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_expert_grouped_batch: block elements must divide the launch width");
+    }
+    const long long gate_up_blocks = (long long)n_groups * (long long)intermediate;
+    const long long down_blocks = (long long)n_groups * (long long)hidden;
+    if (gate_up_blocks > 2147483647LL || down_blocks > 2147483647LL) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_expert_grouped_batch: launch grid exceeds CUDA limits");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    // One metadata upload holds gate/up/down handles, group offsets and
+    // selection rows. 24*n_groups is 8-byte aligned for the handles and
+    // 4-byte aligned for the two int arrays.
+    const size_t handles_bytes = (size_t)n_groups * sizeof(unsigned long long);
+    const size_t offsets_bytes = (size_t)(n_groups + 1) * sizeof(int);
+    const size_t rows_bytes = (size_t)n_selections * sizeof(int);
+    const size_t meta_bytes = 3 * handles_bytes + offsets_bytes + rows_bytes;
+    unsigned char *meta = (unsigned char *)malloc(meta_bytes);
+    if (meta == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_ALLOC, "bi_cuda_expert_grouped_batch: host metadata allocation failed");
+    }
+    memcpy(meta, gate_handles, handles_bytes);
+    memcpy(meta + handles_bytes, up_handles, handles_bytes);
+    memcpy(meta + 2 * handles_bytes, down_handles, handles_bytes);
+    memcpy(meta + 3 * handles_bytes, group_offsets, offsets_bytes);
+    memcpy(meta + 3 * handles_bytes + offsets_bytes, selection_rows, rows_bytes);
+    CUdeviceptr d_meta = 0;
+    int status = bi_cuda_alloc_and_copy(&d_meta, meta, meta_bytes, "cuMemcpyHtoD(grouped expert metadata)", errbuf, errlen);
+    free(meta);
+    if (status != BI_LAUNCH_OK) return status;
+    CUdeviceptr d_gate = d_meta;
+    CUdeviceptr d_up = d_meta + handles_bytes;
+    CUdeviceptr d_down = d_meta + 2 * handles_bytes;
+    CUdeviceptr d_offsets = d_meta + 3 * handles_bytes;
+    CUdeviceptr d_rows = d_offsets + offsets_bytes;
+    const size_t input_bytes = (size_t)n_tokens * (size_t)hidden * sizeof(float);
+    const size_t intermediate_bytes = (size_t)n_selections * (size_t)intermediate * sizeof(float);
+    const size_t out_bytes = (size_t)n_selections * (size_t)hidden * sizeof(float);
+    status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_in, &bi_cuda_state.scratch_in_bytes, input_bytes, "scratch grouped expert input", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) { cuMemFree(d_meta); return status; }
+    CUdeviceptr d_input = bi_cuda_state.scratch_in;
+    CUresult copy_result = cuMemcpyHtoD(d_input, input, input_bytes);
+    if (copy_result != CUDA_SUCCESS) {
+        cuMemFree(d_meta);
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(grouped expert input)", copy_result);
+    }
+    status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_out, &bi_cuda_state.scratch_out_bytes, out_bytes, "scratch grouped expert out", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) { cuMemFree(d_meta); return status; }
+    CUdeviceptr d_out = bi_cuda_state.scratch_out;
+    CUdeviceptr d_intermediate = 0;
+    status = bi_cuda_alloc_device(&d_intermediate, intermediate_bytes, "cuMemAlloc(grouped expert intermediate)", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) { cuMemFree(d_meta); return status; }
+    void *phase1_params[] = {&d_gate, &d_up, &d_offsets, &d_rows, &d_input, &d_intermediate,
+        &n_groups, &hidden, &intermediate, &gu_blocks_per_row, &gu_block_bytes, &gu_dtype, &gu_block_elements};
+    CUresult result = cuLaunchKernel(bi_cuda_state.expert_gate_up_grouped, (unsigned int)gate_up_blocks, 1, 1,
+                                     block_threads, 1, 1, (unsigned int)gate_up_shared, nullptr, phase1_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        status = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(expert_gate_up_grouped)", result);
+    } else {
+        void *phase2_params[] = {&d_down, &d_offsets, &d_intermediate, &d_out,
+            &n_groups, &hidden, &intermediate, &down_blocks_per_row, &down_block_bytes, &down_dtype, &down_block_elements};
+        result = cuLaunchKernel(bi_cuda_state.expert_down_grouped, (unsigned int)down_blocks, 1, 1,
+                                block_threads, 1, 1, (unsigned int)down_shared, nullptr, phase2_params, nullptr);
+        if (result != CUDA_SUCCESS) {
+            status = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(expert_down_grouped)", result);
+        } else {
+            status = bi_cuda_sync_and_read(d_out, out, out_bytes, "expert_grouped_batch", errbuf, errlen);
+        }
+    }
+    cuMemFree(d_intermediate);
+    cuMemFree(d_meta);
     return status;
 }
 

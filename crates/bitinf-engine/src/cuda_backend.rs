@@ -93,6 +93,8 @@ pub const CUDA_KERNEL_NAMES: &[&str] = &[
     "bi_gemv_quant_raw",
     "bi_expert_gate_up_batch",
     "bi_expert_down_batch",
+    "bi_expert_gate_up_grouped",
+    "bi_expert_down_grouped",
     "bi_softmax_f32",
     "bi_attention_scores_softmax_f32",
     "bi_attention_weighted_sum_f32",
@@ -112,6 +114,7 @@ pub const CUDA_LAUNCHER_SYMBOLS: &[&str] = &[
     "bi_cuda_raw_free",
     "bi_cuda_gemv_quant_raw_device",
     "bi_cuda_expert_fused_batch",
+    "bi_cuda_expert_grouped_batch",
     "bi_cuda_gemv_f32_device",
     "bi_cuda_softmax_f32",
     "bi_cuda_attention_f32",
@@ -486,6 +489,30 @@ struct CudaLaunchFns {
         *mut c_char,
         usize,
     ) -> c_int,
+    expert_grouped_batch: unsafe extern "C" fn(
+        *const u64,
+        *const u64,
+        *const u64,
+        c_int,
+        *const c_int,
+        *const c_int,
+        *const f32,
+        c_int,
+        c_int,
+        *mut f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *mut c_char,
+        usize,
+    ) -> c_int,
     gemv_f32_device:
         unsafe extern "C" fn(u64, *const f32, *mut f32, c_int, c_int, *mut c_char, usize) -> c_int,
     gdn_update: unsafe extern "C" fn(
@@ -741,6 +768,7 @@ impl CudaDynamicRuntime {
                 raw_free: library.symbol("bi_cuda_raw_free")?,
                 gemv_quant_raw_device: library.symbol("bi_cuda_gemv_quant_raw_device")?,
                 expert_fused_batch: library.symbol("bi_cuda_expert_fused_batch")?,
+                expert_grouped_batch: library.symbol("bi_cuda_expert_grouped_batch")?,
                 gemv_f32_device: library.symbol("bi_cuda_gemv_f32_device")?,
                 softmax_f32: library.symbol("bi_cuda_softmax_f32")?,
                 attention_f32: library.symbol("bi_cuda_attention_f32")?,
@@ -1001,6 +1029,170 @@ impl CudaDynamicRuntime {
         if code != 0 {
             return Err(Self::launch_error(
                 "expert_fused_batch",
+                code,
+                &error_buffer,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Grouped routed-expert batch: `group_offsets` has `n_groups + 1` entries
+    /// (selections of group g are `group_offsets[g]..group_offsets[g + 1]`),
+    /// `selection_rows[s]` is the token row read by selection s, `input` is
+    /// `[tokens, hidden]` flattened and the result is `[n_selections, hidden]`
+    /// in selection order.
+    #[allow(clippy::too_many_arguments)]
+    fn expert_grouped_batch(
+        &self,
+        gate_handles: &[u64],
+        up_handles: &[u64],
+        down_handles: &[u64],
+        group_offsets: &[i32],
+        selection_rows: &[i32],
+        input: &[f32],
+        tokens: usize,
+        hidden: usize,
+        intermediate: usize,
+        gu_dtype: i32,
+        gu_block_bytes: usize,
+        gu_block_elements: usize,
+        down_dtype: i32,
+        down_block_bytes: usize,
+        down_block_elements: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        let operation = "expert_grouped_batch";
+        let n_groups = gate_handles.len();
+        if n_groups == 0
+            || up_handles.len() != n_groups
+            || down_handles.len() != n_groups
+            || group_offsets.len() != n_groups + 1
+        {
+            return Err(CudaError::shape(
+                operation,
+                "handle and group offset lengths differ",
+            ));
+        }
+        if group_offsets[0] != 0 {
+            return Err(CudaError::shape(operation, "group offsets must start at 0"));
+        }
+        for pair in group_offsets.windows(2) {
+            if pair[1] < pair[0] {
+                return Err(CudaError::shape(
+                    operation,
+                    "group offsets must be monotonic",
+                ));
+            }
+        }
+        let n_selections = usize::try_from(group_offsets[n_groups])
+            .map_err(|_| CudaError::shape(operation, "selection count is negative"))?;
+        if n_selections == 0 || selection_rows.len() != n_selections {
+            return Err(CudaError::shape(
+                operation,
+                "selection rows do not match the group offsets",
+            ));
+        }
+        if tokens == 0 || hidden == 0 || intermediate == 0 {
+            return Err(CudaError::shape(
+                operation,
+                "tokens, hidden and intermediate must be positive",
+            ));
+        }
+        if gu_block_elements == 0 || down_block_elements == 0 {
+            return Err(CudaError::shape(
+                operation,
+                "block elements must be positive",
+            ));
+        }
+        if !hidden.is_multiple_of(gu_block_elements)
+            || !intermediate.is_multiple_of(down_block_elements)
+        {
+            return Err(CudaError::shape(
+                operation,
+                "hidden/intermediate are not a multiple of the block elements",
+            ));
+        }
+        if selection_rows
+            .iter()
+            .any(|&row| row < 0 || row as usize >= tokens)
+        {
+            return Err(CudaError::shape(
+                operation,
+                "selection row is outside the token batch",
+            ));
+        }
+        let input_len = tokens
+            .checked_mul(hidden)
+            .ok_or_else(|| CudaError::shape(operation, "token batch shape overflow"))?;
+        if input.len() != input_len {
+            return Err(CudaError::shape(
+                operation,
+                format!(
+                    "input has {} rows, expected {tokens} x {hidden}",
+                    input.len()
+                ),
+            ));
+        }
+        if (n_groups as i64) * (intermediate as i64) > i32::MAX as i64
+            || (n_groups as i64) * (hidden as i64) > i32::MAX as i64
+        {
+            return Err(CudaError::shape(operation, "launch grid exceeds i32"));
+        }
+        let groups_i = c_int::try_from(n_groups)
+            .map_err(|_| CudaError::shape(operation, "group count exceeds i32"))?;
+        let tokens_i = c_int::try_from(tokens)
+            .map_err(|_| CudaError::shape(operation, "token count exceeds i32"))?;
+        let selections_i = c_int::try_from(n_selections)
+            .map_err(|_| CudaError::shape(operation, "selection count exceeds i32"))?;
+        let hidden_i = c_int::try_from(hidden)
+            .map_err(|_| CudaError::shape(operation, "hidden exceeds i32"))?;
+        let intermediate_i = c_int::try_from(intermediate)
+            .map_err(|_| CudaError::shape(operation, "intermediate exceeds i32"))?;
+        let gu_blocks = c_int::try_from(hidden / gu_block_elements)
+            .map_err(|_| CudaError::shape(operation, "gu blocks exceed i32"))?;
+        let gu_bytes = c_int::try_from(gu_block_bytes)
+            .map_err(|_| CudaError::shape(operation, "gu block bytes exceed i32"))?;
+        let gu_elems = c_int::try_from(gu_block_elements)
+            .map_err(|_| CudaError::shape(operation, "gu block elements exceed i32"))?;
+        let down_blocks = c_int::try_from(intermediate / down_block_elements)
+            .map_err(|_| CudaError::shape(operation, "down blocks exceed i32"))?;
+        let down_bytes = c_int::try_from(down_block_bytes)
+            .map_err(|_| CudaError::shape(operation, "down block bytes exceed i32"))?;
+        let down_elems = c_int::try_from(down_block_elements)
+            .map_err(|_| CudaError::shape(operation, "down block elements exceed i32"))?;
+        let out_len = n_selections
+            .checked_mul(hidden)
+            .ok_or_else(|| CudaError::shape(operation, "output shape overflow"))?;
+        let mut out = vec![0.0f32; out_len];
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.expert_grouped_batch)(
+                gate_handles.as_ptr(),
+                up_handles.as_ptr(),
+                down_handles.as_ptr(),
+                groups_i,
+                group_offsets.as_ptr(),
+                selection_rows.as_ptr(),
+                input.as_ptr(),
+                tokens_i,
+                selections_i,
+                out.as_mut_ptr(),
+                hidden_i,
+                intermediate_i,
+                gu_blocks,
+                gu_bytes,
+                gu_dtype,
+                gu_elems,
+                down_blocks,
+                down_bytes,
+                down_dtype,
+                down_elems,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(
+                "expert_grouped_batch",
                 code,
                 &error_buffer,
             ));
@@ -1686,6 +1878,46 @@ impl CudaDevice {
         )
     }
 
+    /// Run grouped routed experts: one group per unique expert, each group
+    /// covering `group_offsets[g]..group_offsets[g + 1]` selections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn expert_grouped_batch(
+        &self,
+        gate_handles: &[u64],
+        up_handles: &[u64],
+        down_handles: &[u64],
+        group_offsets: &[i32],
+        selection_rows: &[i32],
+        input: &[f32],
+        tokens: usize,
+        hidden: usize,
+        intermediate: usize,
+        gu_dtype: i32,
+        gu_block_bytes: usize,
+        gu_block_elements: usize,
+        down_dtype: i32,
+        down_block_bytes: usize,
+        down_block_elements: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        self.runtime.expert_grouped_batch(
+            gate_handles,
+            up_handles,
+            down_handles,
+            group_offsets,
+            selection_rows,
+            input,
+            tokens,
+            hidden,
+            intermediate,
+            gu_dtype,
+            gu_block_bytes,
+            gu_block_elements,
+            down_dtype,
+            down_block_bytes,
+            down_block_elements,
+        )
+    }
+
     /// Run quantized GEMV against a raw matrix already resident on the device.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_quant_raw_device(
@@ -2085,6 +2317,51 @@ impl CudaBackend {
                 up_handles,
                 down_handles,
                 input,
+                hidden,
+                intermediate,
+                gu_dtype,
+                gu_block_bytes,
+                gu_block_elements,
+                down_dtype,
+                down_block_bytes,
+                down_block_elements,
+            ),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Run grouped routed experts: one group per unique expert, each group
+    /// covering `group_offsets[g]..group_offsets[g + 1]` selections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn expert_grouped_batch(
+        &self,
+        gate_handles: &[u64],
+        up_handles: &[u64],
+        down_handles: &[u64],
+        group_offsets: &[i32],
+        selection_rows: &[i32],
+        input: &[f32],
+        tokens: usize,
+        hidden: usize,
+        intermediate: usize,
+        gu_dtype: i32,
+        gu_block_bytes: usize,
+        gu_block_elements: usize,
+        down_dtype: i32,
+        down_block_bytes: usize,
+        down_block_elements: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.expert_grouped_batch(
+                gate_handles,
+                up_handles,
+                down_handles,
+                group_offsets,
+                selection_rows,
+                input,
+                tokens,
                 hidden,
                 intermediate,
                 gu_dtype,
@@ -2865,7 +3142,7 @@ mod tests {
                 "missing kernel {name}"
             );
         }
-        assert_eq!(CUDA_KERNEL_NAMES.len(), 12);
+        assert_eq!(CUDA_KERNEL_NAMES.len(), 14);
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_dual"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_multi"));
@@ -2873,6 +3150,9 @@ mod tests {
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_quant_raw"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_expert_gate_up_batch"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_expert_down_batch"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_expert_gate_up_grouped"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_expert_down_grouped"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_expert_grouped_batch"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_softmax_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_attention_scores_softmax_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_attention_weighted_sum_f32"));
@@ -2887,6 +3167,144 @@ mod tests {
         assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_load_module"));
         assert!(CUDA_KERNEL_SOURCE.contains("cuModuleLoadData"));
         assert!(CUDA_KERNEL_SOURCE.contains("cuLaunchKernel"));
+    }
+
+    /// Deterministic Q2_0 (64 elements / 18 bytes) raw matrix bytes: f16
+    /// scale plus 16 bytes of 2-bit codes per block.
+    fn q2_0_raw(rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+        let blocks_per_row = cols / 64;
+        assert_eq!(cols % 64, 0);
+        let mut raw = vec![0u8; rows * blocks_per_row * 18];
+        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        for block in 0..rows * blocks_per_row {
+            let base = block * 18;
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // f16 exponent 10 (2^-5) with a varying mantissa: scales ~0.03..0.06.
+            let half_bits: u16 = 0x2800 | ((state >> 32) as u16 & 0x03ff);
+            raw[base..base + 2].copy_from_slice(&half_bits.to_le_bytes());
+            for byte in 0..16 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                raw[base + 2 + byte] = (state >> 40) as u8;
+            }
+        }
+        raw
+    }
+
+    /// Device parity for the grouped routed-expert kernels: every selection
+    /// of `bi_cuda_expert_grouped_batch` must be bit-identical to running the
+    /// same token through the per-expert `bi_cuda_expert_fused_batch`, and an
+    /// expert shared by several tokens must be decoded only once per row.
+    /// Skips when no CUDA device/launcher/module is available (the default
+    /// test environment).
+    #[test]
+    fn grouped_expert_batch_matches_fused_batch_when_cuda_available() {
+        let backend = CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping CUDA grouped-expert parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        let hidden = 128usize;
+        let intermediate = 64usize;
+        let tokens = 6usize;
+        let expert_count = 3usize;
+        let mut gate_handles = Vec::new();
+        let mut up_handles = Vec::new();
+        let mut down_handles = Vec::new();
+        for expert in 0..expert_count {
+            let gate = q2_0_raw(intermediate, hidden, 0x100 + expert as u64);
+            let up = q2_0_raw(intermediate, hidden, 0x200 + expert as u64);
+            let down = q2_0_raw(hidden, intermediate, 0x300 + expert as u64);
+            gate_handles.push(backend.upload_raw(&gate).expect("upload gate"));
+            up_handles.push(backend.upload_raw(&up).expect("upload up"));
+            down_handles.push(backend.upload_raw(&down).expect("upload down"));
+        }
+        let inputs: Vec<Vec<f32>> = (0..tokens)
+            .map(|token| seeded(0x900 + token as u64, hidden))
+            .collect();
+        // Uneven groups: experts 1 is shared by four tokens, the others by one.
+        let groups: Vec<(usize, Vec<usize>)> =
+            vec![(0, vec![2]), (1, vec![0, 3, 4, 5]), (2, vec![1])];
+        let mut group_offsets = vec![0i32];
+        let mut selection_rows: Vec<i32> = Vec::new();
+        for (_, rows) in &groups {
+            selection_rows.extend(rows.iter().map(|&row| row as i32));
+            group_offsets.push(selection_rows.len() as i32);
+        }
+        let flat_input: Vec<f32> = inputs.iter().flatten().copied().collect();
+        let grouped = backend
+            .expert_grouped_batch(
+                &gate_handles,
+                &up_handles,
+                &down_handles,
+                &group_offsets,
+                &selection_rows,
+                &flat_input,
+                tokens,
+                hidden,
+                intermediate,
+                42,
+                18,
+                64,
+                42,
+                18,
+                64,
+            )
+            .expect("grouped expert batch");
+        assert_eq!(grouped.len(), selection_rows.len() * hidden);
+        let mut exact = 0usize;
+        let mut total = 0usize;
+        let mut max_abs = 0.0f32;
+        for (selection, &token) in selection_rows.iter().enumerate() {
+            let token = token as usize;
+            let expert = groups
+                .iter()
+                .find(|(_, rows)| rows.contains(&token))
+                .map(|(expert, _)| *expert)
+                .expect("selection belongs to a group");
+            let reference = backend
+                .expert_fused_batch(
+                    &[gate_handles[expert]],
+                    &[up_handles[expert]],
+                    &[down_handles[expert]],
+                    &inputs[token],
+                    hidden,
+                    intermediate,
+                    42,
+                    18,
+                    64,
+                    42,
+                    18,
+                    64,
+                )
+                .expect("reference fused batch");
+            let row = &grouped[selection * hidden..(selection + 1) * hidden];
+            for (actual, expected) in row.iter().zip(&reference) {
+                total += 1;
+                if actual.to_bits() == expected.to_bits() {
+                    exact += 1;
+                }
+                max_abs = max_abs.max((actual - expected).abs());
+            }
+        }
+        println!("grouped expert parity: bit-exact {exact}/{total}, max_abs_diff={max_abs}");
+        for handle in gate_handles
+            .into_iter()
+            .chain(up_handles)
+            .chain(down_handles)
+        {
+            let _ = backend.free_raw(handle);
+        }
+        assert_eq!(
+            exact, total,
+            "grouped kernels must be bit-identical to the per-expert kernel"
+        );
     }
 
     #[test]

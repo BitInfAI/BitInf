@@ -820,14 +820,14 @@ impl Qwen4Moe {
         }
     }
 
-    /// CPU routed-expert batch: group `(token, rank)` selections by expert
-    /// (stable token order inside each group), compute expert groups on a
-    /// small worker pool, then hand every token its outputs in rank order.
-    fn expert_outputs_cpu_batch(
+    /// Group `(token, rank)` routed selections by expert id (ascending), with
+    /// tokens ascending inside each group. Shared by the CPU batch grouping
+    /// and the grouped GPU routed path so both feed experts the same layout.
+    #[allow(clippy::type_complexity)]
+    fn routed_expert_groups(
         &self,
-        inputs: &[Vec<f32>],
         routes: &[(crate::forward::MoeRoute, Vec<f32>)],
-    ) -> Result<Vec<Vec<Vec<f32>>>, Qwen4ForwardError> {
+    ) -> Result<Vec<(usize, Vec<(usize, usize)>)>, Qwen4ForwardError> {
         let mut groups: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
             std::collections::BTreeMap::new();
         for (token, (route, _weights)) in routes.iter().enumerate() {
@@ -844,7 +844,125 @@ impl Qwen4Moe {
                 groups.entry(expert).or_default().push((token, rank));
             }
         }
-        let group_list: Vec<(usize, Vec<(usize, usize)>)> = groups.into_iter().collect();
+        Ok(groups.into_iter().collect())
+    }
+
+    /// Run the routed experts of one token batch through the grouped GPU
+    /// kernels: selections are grouped by expert, each unique expert runs
+    /// once for all its tokens, and the outputs are scattered back into
+    /// per-token rank order. Returns `None` when the grouped GPU path is
+    /// unavailable so the caller can use the per-token fallback.
+    fn pack_routed_outputs_gpu(
+        &self,
+        provider: &PackedExpertProvider,
+        layer: usize,
+        inputs: &[Vec<f32>],
+        routes: &[(crate::forward::MoeRoute, Vec<f32>)],
+    ) -> Result<Option<Vec<Vec<Vec<f32>>>>, Qwen4ForwardError> {
+        let groups = self.routed_expert_groups(routes)?;
+        let gpu_groups: Vec<(usize, Vec<usize>)> = groups
+            .iter()
+            .map(|(expert, selections)| {
+                (
+                    *expert,
+                    selections
+                        .iter()
+                        .map(|&(token, _rank)| token)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let Some(group_outputs) = provider.forward_batch_gpu_multi(layer, &gpu_groups, inputs)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.scatter_grouped_gpu_outputs(
+            inputs.len(),
+            &groups,
+            group_outputs,
+        )?))
+    }
+
+    /// Scatter grouped GPU routed outputs back into per-token rank slots.
+    /// `groups[g].1` lists the `(token, rank)` selections of expert
+    /// `groups[g].0` and `group_outputs[g]` is the provider's
+    /// `(token rows, per-row outputs)` for that group. Pure data mapping,
+    /// unit-tested without a device.
+    fn scatter_grouped_gpu_outputs(
+        &self,
+        token_count: usize,
+        groups: &[(usize, Vec<(usize, usize)>)],
+        group_outputs: Vec<(Vec<usize>, Vec<Vec<f32>>)>,
+    ) -> Result<Vec<Vec<Vec<f32>>>, Qwen4ForwardError> {
+        if group_outputs.len() != groups.len() {
+            return Err(Qwen4ForwardError::InvalidState {
+                message: format!(
+                    "grouped routed expert batch returned {} groups, expected {}",
+                    group_outputs.len(),
+                    groups.len()
+                ),
+            });
+        }
+        let k = self.experts_per_token;
+        let mut slots: Vec<Vec<Option<Vec<f32>>>> = (0..token_count)
+            .map(|_| (0..k).map(|_| None).collect())
+            .collect();
+        for ((expert, selections), (out_tokens, outputs)) in groups.iter().zip(group_outputs) {
+            if out_tokens.len() != selections.len() || outputs.len() != selections.len() {
+                return Err(Qwen4ForwardError::InvalidState {
+                    message: format!(
+                        "grouped routed expert {expert} returned {}/{} output rows for {} selections",
+                        out_tokens.len(),
+                        outputs.len(),
+                        selections.len()
+                    ),
+                });
+            }
+            for ((&(token, rank), output), &out_token) in
+                selections.iter().zip(outputs).zip(out_tokens.iter())
+            {
+                if out_token != token {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!(
+                            "grouped routed expert {expert} returned token row {out_token} for token {token} rank {rank}"
+                        ),
+                    });
+                }
+                let slot = slots
+                    .get_mut(token)
+                    .and_then(|token_slots| token_slots.get_mut(rank))
+                    .ok_or_else(|| Qwen4ForwardError::InvalidState {
+                        message: format!(
+                            "grouped routed expert {expert} maps to invalid token {token} rank {rank}"
+                        ),
+                    })?;
+                *slot = Some(output);
+            }
+        }
+        let mut outputs = Vec::with_capacity(token_count);
+        for (token, token_slots) in slots.into_iter().enumerate() {
+            let mut token_outputs = Vec::with_capacity(k);
+            for (rank, slot) in token_slots.into_iter().enumerate() {
+                token_outputs.push(slot.ok_or_else(|| Qwen4ForwardError::InvalidState {
+                    message: format!(
+                        "grouped routed expert output missing for token {token} rank {rank}"
+                    ),
+                })?);
+            }
+            outputs.push(token_outputs);
+        }
+        Ok(outputs)
+    }
+
+    /// CPU routed-expert batch: group `(token, rank)` selections by expert
+    /// (stable token order inside each group), compute expert groups on a
+    /// small worker pool, then hand every token its outputs in rank order.
+    fn expert_outputs_cpu_batch(
+        &self,
+        inputs: &[Vec<f32>],
+        routes: &[(crate::forward::MoeRoute, Vec<f32>)],
+    ) -> Result<Vec<Vec<Vec<f32>>>, Qwen4ForwardError> {
+        let group_list = self.routed_expert_groups(routes)?;
         let group_results: Mutex<
             Vec<Option<Result<Vec<(usize, usize, Vec<f32>)>, Qwen4ForwardError>>>,
         > = Mutex::new((0..group_list.len()).map(|_| None).collect());
@@ -959,10 +1077,11 @@ impl Qwen4Moe {
     /// projections use the multi-token dense GEMV path; every token is routed
     /// independently with the same top-k / weight rules as `forward`.
     ///
-    /// Pack GPU routed experts keep the existing per-token
-    /// [`PackedExpertProvider::forward_batch_gpu`] call because the fused CUDA
-    /// expert kernel takes a single token vector. CPU routed experts are
-    /// grouped by expert and merged per token in rank order.
+    /// Pack GPU routed experts are grouped by expert and computed once per
+    /// expert through [`PackedExpertProvider::forward_batch_gpu_multi`]; when
+    /// the grouped path is unavailable the batch falls back to the per-token
+    /// GPU call and then to CPU. CPU routed experts are grouped by expert.
+    /// Every path merges per token in top-k rank order like `forward`.
     fn forward_batch(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, Qwen4ForwardError> {
         let token_count = inputs.len();
         if token_count == 0 {
@@ -1004,16 +1123,24 @@ impl Qwen4Moe {
         let routed_start = std::time::Instant::now();
         let selection_outputs: Vec<Vec<Vec<f32>>> =
             if let Qwen4RoutedExperts::Pack { provider, layer } = &self.experts {
-                let mut per_token = Vec::with_capacity(token_count);
-                for (token, (route, _weights)) in routes.iter().enumerate() {
-                    let token_outputs =
-                        match provider.forward_batch_gpu(*layer, &route.experts, &inputs[token])? {
-                            Some(outputs) => outputs,
-                            None => self.expert_outputs_cpu(&route.experts, &inputs[token])?,
-                        };
-                    per_token.push(token_outputs);
+                match self.pack_routed_outputs_gpu(provider, *layer, inputs, &routes)? {
+                    Some(outputs) => outputs,
+                    None => {
+                        let mut per_token = Vec::with_capacity(token_count);
+                        for (token, (route, _weights)) in routes.iter().enumerate() {
+                            let token_outputs = match provider.forward_batch_gpu(
+                                *layer,
+                                &route.experts,
+                                &inputs[token],
+                            )? {
+                                Some(outputs) => outputs,
+                                None => self.expert_outputs_cpu(&route.experts, &inputs[token])?,
+                            };
+                            per_token.push(token_outputs);
+                        }
+                        per_token
+                    }
                 }
-                per_token
             } else {
                 self.expert_outputs_cpu_batch(inputs, &routes)?
             };
@@ -5723,6 +5850,49 @@ impl GpuExpertState {
         self.entries.insert(key, (handle, data.len()));
         Some(handle)
     }
+
+    /// [`Self::get_or_upload`] that never evicts a key in `protected`, so
+    /// handles collected for one grouped batch stay valid until its launch
+    /// and synchronization finish. Returns `None` when no unprotected entry
+    /// can make room for `data`.
+    fn get_or_upload_protected(
+        &mut self,
+        key: (usize, usize, u8),
+        data: &[u8],
+        backend: &crate::cuda_backend::CudaBackend,
+        protected: &std::collections::HashSet<(usize, usize, u8)>,
+    ) -> Option<u64> {
+        if let Some((handle, _)) = self.entries.get(&key).copied() {
+            self.hits = self.hits.saturating_add(1);
+            if let Some(position) = self.order.iter().position(|item| *item == key) {
+                self.order.remove(position);
+            }
+            self.order.push_back(key);
+            return Some(handle);
+        }
+        self.misses = self.misses.saturating_add(1);
+        let handle = backend.upload_raw(data).ok()?;
+        if data.len() > self.max_bytes {
+            let _ = backend.free_raw(handle);
+            return None;
+        }
+        while self.bytes.saturating_add(data.len()) > self.max_bytes {
+            let Some(position) = self.order.iter().position(|item| !protected.contains(item))
+            else {
+                let _ = backend.free_raw(handle);
+                return None;
+            };
+            let oldest = self.order.remove(position).expect("listed eviction key");
+            if let Some((old_handle, old_bytes)) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(old_bytes);
+                let _ = backend.free_raw(old_handle);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(data.len());
+        self.order.push_back(key);
+        self.entries.insert(key, (handle, data.len()));
+        Some(handle)
+    }
 }
 
 impl PackedExpertProvider {
@@ -6384,6 +6554,226 @@ impl PackedExpertProvider {
                 .map(|chunk| chunk.to_vec())
                 .collect(),
         ))
+    }
+
+    /// Grouped routed-expert GPU batch. Each `(expert, token rows)` group
+    /// resolves its cached gate/up/down handles once and both grouped kernels
+    /// run the whole batch in two launches, decoding an expert row once per
+    /// group instead of once per token. Returns `Some(outputs)` aligned with
+    /// `groups` (one `(token rows, per-row outputs)` entry each), or `None`
+    /// when the grouped GPU path is unavailable and the caller must use the
+    /// per-token path.
+    #[allow(clippy::type_complexity)]
+    fn forward_batch_gpu_multi(
+        &self,
+        layer: usize,
+        groups: &[(usize, Vec<usize>)],
+        inputs: &[Vec<f32>],
+    ) -> Result<Option<Vec<(Vec<usize>, Vec<Vec<f32>>)>>, Qwen4ForwardError> {
+        if self.gpu_disabled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(gpu) = &self.gpu else {
+            return Ok(None);
+        };
+        if layer >= self.layers.len() {
+            return Err(Qwen4ForwardError::InvalidState {
+                message: format!("packed layer {layer} is outside {}", self.layers.len()),
+            });
+        }
+        let layer_info = &self.layers[layer];
+        if layer_info.hadamard_gate_up_folded || layer_info.hadamard_down_folded {
+            return Ok(None);
+        }
+        let gate_up_type = layer_info.gate_up_type;
+        let down_type = layer_info.down_type;
+        if !Self::gpu_supported(gate_up_type) || !Self::gpu_supported(down_type) {
+            return Ok(None);
+        }
+        for input in inputs {
+            if input.len() != self.hidden_size {
+                return Err(Qwen4ForwardError::InvalidConfig {
+                    operation: "PackedExpertProvider::forward_batch_gpu_multi",
+                    message: format!(
+                        "input has {} elements, expected {}",
+                        input.len(),
+                        self.hidden_size
+                    ),
+                });
+            }
+        }
+        let gu_block_bytes = gate_up_type.block_bytes();
+        let gu_block_elements = gate_up_type.block_elements();
+        let down_block_bytes = down_type.block_bytes();
+        let down_block_elements = down_type.block_elements();
+        if !self.hidden_size.is_multiple_of(gu_block_elements)
+            || !self.intermediate_size.is_multiple_of(down_block_elements)
+        {
+            return Ok(None);
+        }
+        // The grouped kernels cache one decoded gate/up or down row per block
+        // in shared memory; rows that do not fit stay on the per-token path.
+        const MAX_SHARED_BYTES: usize = 48 * 1024;
+        const BLOCK_THREADS: usize = 256;
+        let gate_up_shared =
+            (2 * self.hidden_size + 2 * BLOCK_THREADS).checked_mul(std::mem::size_of::<f32>());
+        let down_shared =
+            (self.intermediate_size + BLOCK_THREADS).checked_mul(std::mem::size_of::<f32>());
+        if gate_up_shared.is_none_or(|bytes| bytes > MAX_SHARED_BYTES)
+            || down_shared.is_none_or(|bytes| bytes > MAX_SHARED_BYTES)
+        {
+            return Ok(None);
+        }
+        // Flatten the groups into the kernel selection layout: selections are
+        // contiguous per group, each selection names the token row it reads.
+        let mut selection_rows = Vec::new();
+        let mut group_offsets = Vec::with_capacity(groups.len() + 1);
+        group_offsets.push(0i32);
+        for (expert, tokens) in groups {
+            if *expert >= self.experts_per_layer {
+                return Ok(None);
+            }
+            for &token in tokens {
+                if token >= inputs.len() {
+                    return Err(Qwen4ForwardError::InvalidState {
+                        message: format!(
+                            "routed token row {token} is outside {} batch rows",
+                            inputs.len()
+                        ),
+                    });
+                }
+                selection_rows.push(i32::try_from(token).map_err(|_| {
+                    Qwen4ForwardError::InvalidState {
+                        message: format!("routed token row {token} exceeds i32"),
+                    }
+                })?);
+            }
+            group_offsets.push(i32::try_from(selection_rows.len()).map_err(|_| {
+                Qwen4ForwardError::InvalidState {
+                    message: format!(
+                        "routed selection count {} exceeds i32",
+                        selection_rows.len()
+                    ),
+                }
+            })?);
+        }
+        if selection_rows.is_empty() {
+            return Ok(Some(
+                groups.iter().map(|_| (Vec::new(), Vec::new())).collect(),
+            ));
+        }
+        let gpu_stats = std::env::var_os("BITINF_GPU_STATS").is_some();
+        let gpu_start = gpu_stats.then(std::time::Instant::now);
+        let mut raws = Vec::with_capacity(groups.len());
+        for (expert, _) in groups {
+            raws.push(self.load_raw_expert(layer, *expert, layer_info)?);
+        }
+        let Some(backend) = crate::cuda_backend::global_gpu_backend() else {
+            return Ok(None);
+        };
+        let backend = match backend.lock() {
+            Ok(backend) => backend,
+            Err(_) => {
+                self.gpu_unavailable("global CUDA backend mutex poisoned");
+                return Ok(None);
+            }
+        };
+        let mut state = match gpu.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.gpu_unavailable("GPU expert cache mutex poisoned");
+                return Ok(None);
+            }
+        };
+        // Pin every (layer, expert, role) handle this batch references: a late
+        // upload must not evict an earlier handle before the launch finishes.
+        let mut protected = std::collections::HashSet::with_capacity(groups.len() * 3);
+        for (expert, _) in groups {
+            for role in 0..3u8 {
+                protected.insert((layer, *expert, role));
+            }
+        }
+        let mut gates = Vec::with_capacity(groups.len());
+        let mut ups = Vec::with_capacity(groups.len());
+        let mut downs = Vec::with_capacity(groups.len());
+        for (index, (expert, _)) in groups.iter().enumerate() {
+            let raw = &raws[index];
+            let Some(gate) =
+                state.get_or_upload_protected((layer, *expert, 0), &raw.gate, &backend, &protected)
+            else {
+                return Ok(None);
+            };
+            let Some(up) =
+                state.get_or_upload_protected((layer, *expert, 1), &raw.up, &backend, &protected)
+            else {
+                return Ok(None);
+            };
+            let Some(down) =
+                state.get_or_upload_protected((layer, *expert, 2), &raw.down, &backend, &protected)
+            else {
+                return Ok(None);
+            };
+            gates.push(gate);
+            ups.push(up);
+            downs.push(down);
+        }
+        let mut flat_input = Vec::with_capacity(inputs.len() * self.hidden_size);
+        for input in inputs {
+            flat_input.extend_from_slice(input);
+        }
+        let outputs = match backend.expert_grouped_batch(
+            &gates,
+            &ups,
+            &downs,
+            &group_offsets,
+            &selection_rows,
+            &flat_input,
+            inputs.len(),
+            self.hidden_size,
+            self.intermediate_size,
+            gate_up_type.ggml_type_id() as i32,
+            gu_block_bytes,
+            gu_block_elements,
+            down_type.ggml_type_id() as i32,
+            down_block_bytes,
+            down_block_elements,
+        ) {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                self.gpu_unavailable(&error.to_string());
+                return Ok(None);
+            }
+        };
+        if let Some(gpu_start) = gpu_start {
+            eprintln!(
+                "bitinf: GPU expert grouped layer={} tokens={} selections={} groups={} entries={} bytes={} hits={} misses={} batch_ms={:.3}",
+                layer,
+                inputs.len(),
+                selection_rows.len(),
+                groups.len(),
+                state.entries.len(),
+                state.bytes,
+                state.hits,
+                state.misses,
+                gpu_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        if outputs.len() != selection_rows.len() * self.hidden_size {
+            self.gpu_unavailable("grouped expert kernel returned an unexpected output size");
+            return Ok(None);
+        }
+        let mut results = Vec::with_capacity(groups.len());
+        let mut selection_offset = 0usize;
+        for (_expert, tokens) in groups {
+            let mut rows_out = Vec::with_capacity(tokens.len());
+            for selection in 0..tokens.len() {
+                let start = (selection_offset + selection) * self.hidden_size;
+                rows_out.push(outputs[start..start + self.hidden_size].to_vec());
+            }
+            selection_offset += tokens.len();
+            results.push((tokens.clone(), rows_out));
+        }
+        Ok(Some(results))
     }
 
     fn forward_raw_expert(
@@ -14657,5 +15047,230 @@ mod tests {
             matches!(err, Qwen4ForwardError::Forward(_)),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn routed_expert_groups_order_by_expert_then_token() {
+        let moe = tiny_moe(128, 4, 2, 128, true, 1.0, false, false);
+        let route = |experts: Vec<usize>| {
+            (
+                crate::forward::MoeRoute {
+                    experts,
+                    weights: vec![0.5, 0.5],
+                },
+                vec![0.5, 0.5],
+            )
+        };
+        let routes = vec![
+            route(vec![3, 1]),
+            route(vec![1, 3]),
+            route(vec![1, 2]),
+            route(vec![0, 1]),
+        ];
+        let groups = moe.routed_expert_groups(&routes).expect("groups");
+        assert_eq!(
+            groups,
+            vec![
+                (0, vec![(3, 0)]),
+                (1, vec![(0, 1), (1, 0), (2, 0), (3, 1)]),
+                (2, vec![(2, 1)]),
+                (3, vec![(0, 0), (1, 1)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn scatter_grouped_gpu_outputs_restores_rank_order() {
+        let moe = tiny_moe(128, 4, 2, 128, true, 1.0, false, false);
+        // token0 -> [3, 1], token1 -> [1, 3], token2 -> [1, 3]
+        let selections: Vec<(usize, Vec<(usize, usize)>)> = vec![
+            (1, vec![(0, 1), (1, 0), (2, 0)]),
+            (3, vec![(0, 0), (1, 1), (2, 1)]),
+        ];
+        let group_outputs = vec![
+            (vec![0, 1, 2], vec![vec![1.0], vec![2.0], vec![3.0]]),
+            (vec![0, 1, 2], vec![vec![10.0], vec![20.0], vec![30.0]]),
+        ];
+        let outputs = moe
+            .scatter_grouped_gpu_outputs(3, &selections, group_outputs)
+            .expect("scatter");
+        assert_eq!(
+            outputs,
+            vec![
+                vec![vec![10.0], vec![1.0]],
+                vec![vec![2.0], vec![20.0]],
+                vec![vec![3.0], vec![30.0]],
+            ]
+        );
+
+        // A missing selection must be reported instead of silently dropped.
+        let incomplete = vec![(0, vec![(0, 0)]), (1, vec![(0, 1)])];
+        let only_one = vec![(vec![0], vec![vec![1.0]])];
+        let err = moe
+            .scatter_grouped_gpu_outputs(1, &incomplete, only_one)
+            .expect_err("missing group must error");
+        assert!(matches!(err, Qwen4ForwardError::InvalidState { .. }));
+    }
+
+    /// Deterministic Q2_0 raw matrix bytes: per 64-element block an f16 scale
+    /// (exponent 10, varying mantissa) and 16 bytes of 2-bit codes.
+    fn q2_0_raw_bytes(rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+        assert_eq!(cols % 64, 0);
+        let blocks_per_row = cols / 64;
+        let mut raw = vec![0u8; rows * blocks_per_row * 18];
+        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        for block in 0..rows * blocks_per_row {
+            let base = block * 18;
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let half_bits: u16 = 0x2800 | ((state >> 32) as u16 & 0x03ff);
+            raw[base..base + 2].copy_from_slice(&half_bits.to_le_bytes());
+            for byte in 0..16 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                raw[base + 2 + byte] = (state >> 40) as u8;
+            }
+        }
+        raw
+    }
+
+    /// End-to-end Pack provider parity on a device: grouped GPU routed
+    /// forward must equal the per-token expert GPU forward bit for bit, and
+    /// each (expert, role) handle must be uploaded once per layer.
+    /// Skips when no CUDA expert backend was opened.
+    #[test]
+    fn packed_expert_provider_grouped_gpu_matches_per_expert_gpu() {
+        let dir = PackTempDir::new("q2-grouped-gpu");
+        let hidden = 128usize;
+        let intermediate = 64usize;
+        let gate = q2_0_raw_bytes(intermediate, hidden, 0x11);
+        let up = q2_0_raw_bytes(intermediate, hidden, 0x22);
+        let down = q2_0_raw_bytes(hidden, intermediate, 0x33);
+        let blob_bytes = gate.len() + up.len() + down.len();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&gate);
+        blob.extend_from_slice(&up);
+        blob.extend_from_slice(&down);
+        let expert_count = 4usize;
+        let mut experts = Vec::with_capacity(blob.len() * expert_count);
+        for _ in 0..expert_count {
+            experts.extend_from_slice(&blob);
+        }
+        std::fs::write(dir.path.join("experts.bin"), &experts).expect("write experts");
+        std::fs::write(dir.path.join("dense.bin"), [0u8; 4]).expect("write dummy dense");
+        std::fs::write(
+            dir.path.join("index.txt"),
+            "# pack index v3\n# align 64 pool 64 tensors 1\ndummy 0 2 0 4 0 4 1 0 0 0 0 0 0 0 0 0 0 0\n",
+        )
+        .expect("write index");
+        let table = format!(
+            "# native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off (n_expert 4, total {})\n0 42 42 0 {blob_bytes} 0 {} {}\n",
+            experts.len(),
+            gate.len(),
+            gate.len() + up.len()
+        );
+        std::fs::write(dir.path.join("native_experts.txt"), table).expect("write table");
+        let pack = PackModel::open(&dir.path).expect("open pack");
+        let provider =
+            PackedExpertProvider::from_pack(&pack, 1, hidden, intermediate, expert_count)
+                .expect("provider layout")
+                .expect("layer table provider");
+        if provider.gpu.is_none() {
+            eprintln!("skipping grouped provider GPU parity: CUDA expert backend unavailable");
+            return;
+        }
+        let inputs: Vec<Vec<f32>> = (0..5)
+            .map(|token| {
+                (0..hidden)
+                    .map(|index| ((index * 7 + token * 13) % 29) as f32 * 0.0625 - 0.875)
+                    .collect()
+            })
+            .collect();
+        let groups: Vec<(usize, Vec<usize>)> = vec![(0, vec![0, 2, 3]), (1, vec![1, 4])];
+        let grouped = provider
+            .forward_batch_gpu_multi(0, &groups, &inputs)
+            .expect("grouped forward")
+            .expect("grouped GPU path");
+        assert_eq!(grouped.len(), groups.len());
+        let mut exact = 0usize;
+        let mut total = 0usize;
+        for ((expert, tokens), (out_tokens, outputs)) in groups.iter().zip(grouped) {
+            assert_eq!(&out_tokens, tokens);
+            assert_eq!(outputs.len(), tokens.len());
+            for (token, output) in tokens.iter().zip(outputs) {
+                let reference = provider
+                    .forward_batch_gpu(0, &[*expert], &inputs[*token])
+                    .expect("per-token GPU forward")
+                    .expect("per-token GPU available")
+                    .pop()
+                    .expect("one expert row");
+                for (actual, expected) in output.iter().zip(&reference) {
+                    total += 1;
+                    if actual.to_bits() == expected.to_bits() {
+                        exact += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            exact, total,
+            "grouped provider output must match per-token expert GPU output bit for bit"
+        );
+        // Both experts decode once per layer: 2 experts x 3 roles cached.
+        let (hits_before_repeat, misses_before_repeat) = {
+            let state = provider
+                .gpu
+                .as_ref()
+                .expect("gpu state")
+                .lock()
+                .expect("gpu lock");
+            assert_eq!(state.entries.len(), 6);
+            assert_eq!(state.misses, 6);
+            (state.hits, state.misses)
+        };
+        let grouped_again = provider
+            .forward_batch_gpu_multi(0, &groups, &inputs)
+            .expect("second grouped forward")
+            .expect("grouped GPU path");
+        assert_eq!(grouped_again.len(), groups.len());
+        let state = provider
+            .gpu
+            .as_ref()
+            .expect("gpu state")
+            .lock()
+            .expect("gpu lock");
+        assert_eq!(state.entries.len(), 6);
+        assert_eq!(state.misses, misses_before_repeat);
+        assert_eq!(state.hits, hits_before_repeat + 6);
+        drop(state);
+
+        // MoE-level: a 4-expert top_k=2 batch routes uneven groups through the
+        // grouped provider and merges them in rank order; per-token `forward`
+        // stays on the existing single-token GPU expert path.
+        let mut moe = tiny_moe(
+            hidden,
+            expert_count,
+            2,
+            intermediate,
+            true,
+            0.75,
+            false,
+            true,
+        );
+        moe.experts = Qwen4RoutedExperts::Pack {
+            provider: Arc::clone(&provider),
+            layer: 0,
+        };
+        let moe_inputs: Vec<Vec<f32>> = (0..6)
+            .map(|token| moe_fixture_vector(hidden, 31_000 + token as u64))
+            .collect();
+        let batch = moe.forward_batch(&moe_inputs).expect("grouped MoE batch");
+        let expected: Vec<Vec<f32>> = moe_inputs
+            .iter()
+            .map(|input| moe.forward(input).expect("per-token MoE forward"))
+            .collect();
+        assert_rows_close(&batch, &expected, 1e-5, "grouped MoE batch");
     }
 }
