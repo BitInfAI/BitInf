@@ -203,7 +203,7 @@ use bitinf_control::gguf::GgufArray;
 use crate::forward::{
     dot, moe_top_k_route, softmax, Activation, Attention, CanonicalPackedData,
     CanonicalPackedFileData, EmbeddingTable, ForwardError, GatedFfn, KvCache, Linear,
-    LinearRawData, Matrix, RmsNorm, Rope, IQ4NL_CODEBOOK,
+    LinearRawData, Matrix, RmsNorm, Rope, RopePairing, IQ4NL_CODEBOOK,
 };
 use crate::model::{canonical_tensor_name, BitInfFile, Model, ModelConfig, ModelRole};
 use crate::pack_model::{ExpertRole, HadamardSignMode, PackError, PackModel, PackTensor};
@@ -1864,6 +1864,9 @@ struct Qwen4AttentionWeights {
     cache: KvCache,
     rotated_dense: bool,
     qsa: Option<Box<QsaRuntime>>,
+    /// Lazily allocated single-token decode device chain buffers (see
+    /// [`AttnDeviceChain`]); `None` until the first device-chain token.
+    device_chain: Option<AttnDeviceChain>,
 }
 
 impl fmt::Debug for Qwen4AttentionWeights {
@@ -5941,6 +5944,539 @@ fn qwen4_split_attention_rows(
     Ok(rows)
 }
 
+/// Initial token capacity of the per-layer device KV cache / score buffers of
+/// the single-token attention decode chain (doubles on demand).
+const ATTN_DEVICE_INITIAL_CAPACITY: usize = 64;
+/// Largest head width the attention decode kernels accept (`bi_attn_*`).
+const ATTN_DEVICE_MAX_HEAD_DIM: usize = 1024;
+/// Largest total head count (query + KV) the prepare kernel's single launch
+/// accepts.
+const ATTN_DEVICE_MAX_HEADS: usize = 1024;
+
+/// Count of successful device-chain attention tokens (tests assert the chain
+/// actually ran instead of silently falling back).
+#[cfg(test)]
+static ATTN_DEVICE_CHAIN_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn log_attn_device_chain_active() {
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    if LOGGED.set(()).is_ok() {
+        eprintln!(
+            "bitinf: Attention device chain active (qkv device output, fused QK RMSNorm+RoPE/M-RoPE+fp16 KV rounding+KV append+GQA decode+query gate, o_proj device input, one sync)"
+        );
+    }
+}
+
+/// Device-resident buffers of one attention layer's single-token decode chain.
+///
+/// `proj` holds the q/k/v quad-GEMV output (q rows `[query | gate]` per head,
+/// then k rows, then v rows), `query`/`attended` hold `[num_heads * head_dim]`
+/// f32, `scores` holds `[num_heads, capacity]` f32, `status` holds
+/// `[num_heads]` i32 softmax status words, `cache_k`/`cache_v` hold the q4lite
+/// KV cache `[capacity, num_kv_heads * head_dim]`, and `q_norm`/`k_norm`/
+/// `inv_freq` hold the small per-layer weights (`inv_freq[pair] =
+/// base^(-2 * pair / rotary_dim)`). `device_len` counts the leading cache
+/// positions that match the host `KvCache` mirror: the host path appends every
+/// new K/V slot after a successful chain token, and any host mutation (batch
+/// prefill, fallback, clear) makes the next chain call re-upload the host
+/// prefix.
+struct AttnDeviceChain {
+    q_norm_handle: u64,
+    k_norm_handle: u64,
+    inv_freq_handle: u64,
+    proj_handle: u64,
+    query_handle: u64,
+    attended_handle: u64,
+    scores_handle: u64,
+    status_handle: u64,
+    cache_k_handle: u64,
+    cache_v_handle: u64,
+    capacity: usize,
+    device_len: usize,
+    hidden: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    norm_eps: f32,
+    rope_base: f32,
+}
+
+fn free_attn_device_chain(gpu: &mut crate::cuda_backend::CudaBackend, chain: AttnDeviceChain) {
+    for handle in [
+        chain.q_norm_handle,
+        chain.k_norm_handle,
+        chain.inv_freq_handle,
+        chain.proj_handle,
+        chain.query_handle,
+        chain.attended_handle,
+        chain.scores_handle,
+        chain.status_handle,
+        chain.cache_k_handle,
+        chain.cache_v_handle,
+    ] {
+        let _ = gpu.free_raw(handle);
+    }
+}
+
+impl Drop for Qwen4AttentionWeights {
+    fn drop(&mut self) {
+        if self.device_chain.is_none() {
+            return;
+        }
+        let Some(backend) = crate::cuda_backend::global_gpu_backend() else {
+            return;
+        };
+        let Ok(mut gpu) = backend.lock() else {
+            return;
+        };
+        if let Some(chain) = self.device_chain.take() {
+            free_attn_device_chain(&mut gpu, chain);
+        }
+    }
+}
+
+fn upload_attn_floats(gpu: &mut crate::cuda_backend::CudaBackend, values: &[f32]) -> Option<u64> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            values.as_ptr().cast::<u8>(),
+            values.len().checked_mul(std::mem::size_of::<f32>())?,
+        )
+    };
+    gpu.upload_raw(bytes).ok()
+}
+
+/// Make the device KV cache prefix equal to the host mirror's `[0..len)`.
+/// Returns false (and leaves `device_len` unchanged) when an upload fails.
+fn sync_attn_cache_prefix(
+    gpu: &mut crate::cuda_backend::CudaBackend,
+    chain: &mut AttnDeviceChain,
+    cache: &KvCache,
+) -> bool {
+    let host_len = cache.len();
+    if chain.device_len == host_len {
+        return true;
+    }
+    let Some(kv_width) = chain.num_kv_heads.checked_mul(chain.head_dim) else {
+        return false;
+    };
+    let Some(prefix_len) = host_len.checked_mul(kv_width) else {
+        return false;
+    };
+    if prefix_len > 0 {
+        let keys = cache.keys();
+        let values = cache.values();
+        if keys.len() < prefix_len || values.len() < prefix_len {
+            return false;
+        }
+        let key_bytes = unsafe {
+            std::slice::from_raw_parts(
+                keys.as_ptr().cast::<u8>(),
+                prefix_len * std::mem::size_of::<f32>(),
+            )
+        };
+        let value_bytes = unsafe {
+            std::slice::from_raw_parts(
+                values.as_ptr().cast::<u8>(),
+                prefix_len * std::mem::size_of::<f32>(),
+            )
+        };
+        if gpu.device_upload(chain.cache_k_handle, key_bytes).is_err() {
+            return false;
+        }
+        if gpu
+            .device_upload(chain.cache_v_handle, value_bytes)
+            .is_err()
+        {
+            return false;
+        }
+    }
+    chain.device_len = host_len;
+    true
+}
+
+impl Qwen4AttentionWeights {
+    /// Lazily allocate the per-layer device buffers of the single-token
+    /// attention decode chain. Returns `None` when an allocation fails or when
+    /// an existing chain was built for a different geometry.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_attn_device_chain(
+        &mut self,
+        gpu: &mut crate::cuda_backend::CudaBackend,
+        hidden: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_base: f32,
+        eps: f32,
+    ) -> Option<()> {
+        if let Some(chain) = self.device_chain.as_ref() {
+            let same = chain.hidden == hidden
+                && chain.num_heads == num_heads
+                && chain.num_kv_heads == num_kv_heads
+                && chain.head_dim == head_dim
+                && chain.rotary_dim == rotary_dim
+                && chain.norm_eps.to_bits() == eps.to_bits()
+                && chain.rope_base.to_bits() == rope_base.to_bits();
+            return same.then_some(());
+        }
+        let kv_width = num_kv_heads.checked_mul(head_dim)?;
+        let query_width = num_heads.checked_mul(head_dim)?;
+        let proj_len = query_width
+            .checked_mul(2)?
+            .checked_add(kv_width.checked_mul(2)?)?;
+        let capacity = ATTN_DEVICE_INITIAL_CAPACITY.max(self.cache.len().checked_add(1)?);
+        let scores_len = num_heads.checked_mul(capacity)?;
+        let cache_len = capacity.checked_mul(kv_width)?;
+        if self.q_norm.weight().len() != head_dim || self.k_norm.weight().len() != head_dim {
+            return None;
+        }
+        let inv_freq: Vec<f32> = (0..rotary_dim / 2)
+            .map(|pair| {
+                let exponent = -2.0 * pair as f32 / rotary_dim as f32;
+                rope_base.powf(exponent)
+            })
+            .collect();
+        let zero_proj = vec![0.0f32; proj_len];
+        let zero_query = vec![0.0f32; query_width];
+        let zero_scores = vec![0.0f32; scores_len];
+        let zero_cache = vec![0.0f32; cache_len];
+        let sources: [&[f32]; 9] = [
+            self.q_norm.weight(),
+            self.k_norm.weight(),
+            &inv_freq,
+            &zero_proj,
+            &zero_query,
+            &zero_query,
+            &zero_scores,
+            &zero_cache,
+            &zero_cache,
+        ];
+        let mut handles = [0u64; 9];
+        for (slot, source) in handles.iter_mut().zip(sources) {
+            match upload_attn_floats(gpu, source) {
+                Some(handle) => *slot = handle,
+                None => {
+                    for handle in handles {
+                        if handle != 0 {
+                            let _ = gpu.free_raw(handle);
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        let status_bytes = vec![0u8; num_heads.checked_mul(std::mem::size_of::<i32>())?];
+        let status_handle = match gpu.upload_raw(&status_bytes) {
+            Ok(handle) => handle,
+            Err(_) => {
+                for handle in handles {
+                    if handle != 0 {
+                        let _ = gpu.free_raw(handle);
+                    }
+                }
+                return None;
+            }
+        };
+        let chain = AttnDeviceChain {
+            q_norm_handle: handles[0],
+            k_norm_handle: handles[1],
+            inv_freq_handle: handles[2],
+            proj_handle: handles[3],
+            query_handle: handles[4],
+            attended_handle: handles[5],
+            scores_handle: handles[6],
+            cache_k_handle: handles[7],
+            cache_v_handle: handles[8],
+            status_handle,
+            capacity,
+            device_len: 0,
+            hidden,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            norm_eps: eps,
+            rope_base,
+        };
+        self.device_chain = Some(chain);
+        Some(())
+    }
+
+    /// Grow the resident KV cache and score buffers to at least `needed`
+    /// positions (doubling), carrying the valid cache prefix with a
+    /// device-to-device copy.
+    fn grow_attn_device_chain(
+        gpu: &mut crate::cuda_backend::CudaBackend,
+        chain: &mut AttnDeviceChain,
+        needed: usize,
+    ) -> Option<()> {
+        if needed <= chain.capacity {
+            return Some(());
+        }
+        let new_capacity = needed.max(chain.capacity.checked_mul(2)?);
+        let kv_width = chain.num_kv_heads.checked_mul(chain.head_dim)?;
+        let bytes_per_slot = kv_width.checked_mul(std::mem::size_of::<f32>())?;
+        let cache_bytes = new_capacity.checked_mul(bytes_per_slot)?;
+        let scores_bytes = new_capacity
+            .checked_mul(chain.num_heads)?
+            .checked_mul(std::mem::size_of::<f32>())?;
+        let new_k = gpu.upload_raw(&vec![0u8; cache_bytes]).ok()?;
+        let new_v = match gpu.upload_raw(&vec![0u8; cache_bytes]) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = gpu.free_raw(new_k);
+                return None;
+            }
+        };
+        let new_scores = match gpu.upload_raw(&vec![0u8; scores_bytes]) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = gpu.free_raw(new_k);
+                let _ = gpu.free_raw(new_v);
+                return None;
+            }
+        };
+        let copy_bytes = chain
+            .device_len
+            .min(chain.capacity)
+            .checked_mul(bytes_per_slot)?;
+        if copy_bytes > 0
+            && (gpu
+                .device_copy(new_k, chain.cache_k_handle, copy_bytes)
+                .is_err()
+                || gpu
+                    .device_copy(new_v, chain.cache_v_handle, copy_bytes)
+                    .is_err())
+        {
+            let _ = gpu.free_raw(new_k);
+            let _ = gpu.free_raw(new_v);
+            let _ = gpu.free_raw(new_scores);
+            return None;
+        }
+        let _ = gpu.free_raw(chain.cache_k_handle);
+        let _ = gpu.free_raw(chain.cache_v_handle);
+        let _ = gpu.free_raw(chain.scores_handle);
+        chain.cache_k_handle = new_k;
+        chain.cache_v_handle = new_v;
+        chain.scores_handle = new_scores;
+        chain.capacity = new_capacity;
+        Some(())
+    }
+
+    /// Fused single-token attention decode chain.
+    ///
+    /// The q/k/v projections run as one quad GEMV into a device buffer
+    /// (`bi_cuda_attn_decode_step`), QK RMSNorm + RoPE/M-RoPE + optional fp16
+    /// KV rounding + KV-cache append + GQA decode attention + sigmoid query
+    /// gate run as two kernels over the device-resident KV cache, and o_proj
+    /// reads the device-resident attended vector (same `bi_gemv_f32` kernel as
+    /// the host dense path). Per layer the two synchronizing round trips (qkv
+    /// group GEMV, o_proj) plus the host norm/RoPE/attention work collapse
+    /// into one synchronize and one output D2H (plus the tiny K/V-slot and
+    /// status copies after that same synchronize).
+    ///
+    /// `Ok(None)` means a precondition was not met (QSA layer, dense_rot,
+    /// unsupported geometry, GPU dense disabled or below threshold, bias,
+    /// host cache length mismatch, invalid M-RoPE sections) or the device call
+    /// failed; the caller then runs the unchanged reference path. The host KV
+    /// cache is kept in sync by appending the device-computed K/V slot after
+    /// every successful token, so reference/batch paths always observe the
+    /// same cache (and any host-side cache mutation triggers a re-upload on
+    /// the next chain call).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_attn_device_chain(
+        &mut self,
+        rope: &Rope,
+        attention: &Attention,
+        input: &[f32],
+        position: usize,
+        mrope_position: Qwen4Position3D,
+        mrope_sections: Option<&[usize]>,
+        fp16_kv_cache: bool,
+    ) -> Result<Option<Vec<f32>>, Qwen4ForwardError> {
+        if self.qsa.is_some() || self.rotated_dense {
+            return Ok(None);
+        }
+        let hidden = self.q_proj.in_features();
+        if input.len() != hidden {
+            return Ok(None);
+        }
+        let num_heads = attention.num_heads();
+        let num_kv_heads = attention.num_kv_heads();
+        let head_dim = attention.head_dim();
+        let rotary_dim = rope.rotary_dim();
+        let Some(kv_width) = num_kv_heads.checked_mul(head_dim) else {
+            return Ok(None);
+        };
+        let Some(query_width) = num_heads.checked_mul(head_dim) else {
+            return Ok(None);
+        };
+        let Some(q_rows) = query_width.checked_mul(2) else {
+            return Ok(None);
+        };
+        if head_dim == 0
+            || head_dim > ATTN_DEVICE_MAX_HEAD_DIM
+            || num_heads == 0
+            || num_kv_heads == 0
+            || !num_heads.is_multiple_of(num_kv_heads)
+            || num_heads
+                .checked_add(num_kv_heads)
+                .is_none_or(|total| total > ATTN_DEVICE_MAX_HEADS)
+            || rope.head_dim() != head_dim
+            || rope.pairing() != RopePairing::HalfSplit
+            || rotary_dim == 0
+            || rotary_dim > head_dim
+            || !rotary_dim.is_multiple_of(2)
+        {
+            return Ok(None);
+        }
+        if let Some(sections) = mrope_sections {
+            if sections.len() < 3 || validate_mrope_sections(rotary_dim, sections).is_err() {
+                return Ok(None);
+            }
+        }
+        if self.q_proj.out_features() != q_rows
+            || self.q_proj.in_features() != hidden
+            || self.k_proj.out_features() != kv_width
+            || self.k_proj.in_features() != hidden
+            || self.v_proj.out_features() != kv_width
+            || self.v_proj.in_features() != hidden
+            || self.o_proj.out_features() != hidden
+            || self.o_proj.in_features() != query_width
+            || self.q_norm.dim() != head_dim
+            || self.k_norm.dim() != head_dim
+            || self.q_norm.eps().to_bits() != self.k_norm.eps().to_bits()
+            || self.q_proj.bias_values().is_some()
+            || self.k_proj.bias_values().is_some()
+            || self.v_proj.bias_values().is_some()
+            || self.o_proj.bias_values().is_some()
+            || self.cache.num_kv_heads() != num_kv_heads
+            || self.cache.head_dim() != head_dim
+            || self.cache.len() != position
+            || position >= self.cache.max_seq_len()
+        {
+            return Ok(None);
+        }
+        let Some(backend) = crate::cuda_backend::global_gpu_backend() else {
+            return Ok(None);
+        };
+        let Ok(mut gpu) = backend.lock() else {
+            return Ok(None);
+        };
+        let Some((q_handle, _, _)) = self.q_proj.gpu_handle_ready(&mut gpu) else {
+            return Ok(None);
+        };
+        let Some((k_handle, _, _)) = self.k_proj.gpu_handle_ready(&mut gpu) else {
+            return Ok(None);
+        };
+        let Some((v_handle, _, _)) = self.v_proj.gpu_handle_ready(&mut gpu) else {
+            return Ok(None);
+        };
+        let Some((o_handle, _, _)) = self.o_proj.gpu_handle_ready(&mut gpu) else {
+            return Ok(None);
+        };
+        let eps = self.q_norm.eps();
+        let rope_base = rope.base();
+        if self
+            .ensure_attn_device_chain(
+                &mut gpu,
+                hidden,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                rotary_dim,
+                rope_base,
+                eps,
+            )
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let needed = position + 1;
+        let mut out = vec![0.0f32; hidden];
+        let mut kv_slot = vec![0.0f32; 2 * kv_width];
+        let mut status = vec![0i32; num_heads];
+        let step_result = {
+            let Some(chain) = self.device_chain.as_mut() else {
+                return Ok(None);
+            };
+            if Self::grow_attn_device_chain(&mut gpu, chain, needed).is_none() {
+                return Ok(None);
+            }
+            if !sync_attn_cache_prefix(&mut gpu, chain, &self.cache) {
+                chain.device_len = 0;
+                return Ok(None);
+            }
+            let step = crate::cuda_backend::AttnDecodeStep {
+                input,
+                handles: crate::cuda_backend::AttnDecodeHandles {
+                    q_proj: q_handle,
+                    k_proj: k_handle,
+                    v_proj: v_handle,
+                    o_proj: o_handle,
+                    q_norm: chain.q_norm_handle,
+                    k_norm: chain.k_norm_handle,
+                    inv_freq: chain.inv_freq_handle,
+                    cache_k: chain.cache_k_handle,
+                    cache_v: chain.cache_v_handle,
+                    proj: chain.proj_handle,
+                    query: chain.query_handle,
+                    attended: chain.attended_handle,
+                    scores: chain.scores_handle,
+                    status: chain.status_handle,
+                },
+                geometry: crate::cuda_backend::AttnDecodeGeometry {
+                    hidden,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    rotary_dim,
+                    position,
+                    kv_capacity: chain.capacity,
+                    rms_eps: eps,
+                    scale: attention.scale(),
+                    mrope: mrope_sections.is_some(),
+                    fp16_kv: fp16_kv_cache,
+                },
+                mrope_sections: mrope_sections.unwrap_or(&[]),
+                mrope_positions: [
+                    mrope_position.temporal,
+                    mrope_position.height,
+                    mrope_position.width,
+                ],
+                out: &mut out,
+                kv_slot_out: &mut kv_slot,
+                status_out: &mut status,
+            };
+            gpu.attn_decode_step(step)
+        };
+        if step_result.is_err() {
+            // The device cache may hold a partially written slot; force the
+            // full host prefix to be re-uploaded on the next chain attempt.
+            if let Some(chain) = self.device_chain.as_mut() {
+                chain.device_len = 0;
+            }
+            return Ok(None);
+        }
+        let (k_slot, v_slot) = kv_slot.split_at(kv_width);
+        if self.cache.append(k_slot, v_slot).is_err() {
+            if let Some(chain) = self.device_chain.as_mut() {
+                chain.device_len = 0;
+            }
+            return Ok(None);
+        }
+        if let Some(chain) = self.device_chain.as_mut() {
+            chain.device_len = position + 1;
+        }
+        #[cfg(test)]
+        ATTN_DEVICE_CHAIN_RUNS.fetch_add(1, Ordering::Relaxed);
+        log_attn_device_chain_active();
+        Ok(Some(out))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_qwen4_attention(
     rope: &Rope,
@@ -5953,6 +6489,17 @@ fn forward_qwen4_attention(
     fp16_kv_cache: bool,
 ) -> Result<Vec<f32>, Qwen4ForwardError> {
     let head_dim = attention.head_dim();
+    if let Some(attended) = weights.forward_attn_device_chain(
+        rope,
+        attention,
+        input,
+        position,
+        mrope_position,
+        mrope_sections,
+        fp16_kv_cache,
+    )? {
+        return Ok(attended);
+    }
     let rotated_input = if weights.rotated_dense {
         let mut values = input.to_vec();
         fwht128_in_place(&mut values, "forward_qwen4_attention")?;
@@ -8527,6 +9074,7 @@ fn load_attention_weights(
         cache,
         rotated_dense,
         qsa,
+        device_chain: None,
     })
 }
 
@@ -15434,6 +15982,472 @@ mod tests {
             table.row(rows - 1).expect("sparse embedding row"),
             dense_row
         );
+    }
+
+    fn attn_test_lcg(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let unit = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+                (unit * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn attn_test_matvec(weights: &[f32], rows: usize, cols: usize, input: &[f32]) -> Vec<f32> {
+        (0..rows)
+            .map(|row| {
+                let mut acc = 0.0f32;
+                for col in 0..cols {
+                    acc += weights[row * cols + col] * input[col];
+                }
+                acc
+            })
+            .collect()
+    }
+
+    /// Host f32 reference for one dense attention token through the unchanged
+    /// reference building blocks: scalar projections, `prepare_qwen4_dense_
+    /// attention_token` (QK norm, RoPE/M-RoPE, fp16 rounding, gate split),
+    /// `Attention::forward_step` (host KV cache append + attention) and the
+    /// sigmoid query gate, then the scalar o_proj matvec. `q_w`/`k_w`/`v_w`/
+    /// `o_w` are the dense weight matrices `[rows, cols]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_test_reference(
+        rope: &Rope,
+        attention: &Attention,
+        q_norm: &RmsNorm,
+        k_norm: &RmsNorm,
+        q_w: &[f32],
+        k_w: &[f32],
+        v_w: &[f32],
+        o_w: &[f32],
+        hidden: usize,
+        cache: &mut KvCache,
+        input: &[f32],
+        position: usize,
+        mrope_position: Qwen4Position3D,
+        mrope_sections: Option<&[usize]>,
+        fp16_kv_cache: bool,
+    ) -> Vec<f32> {
+        let head_dim = attention.head_dim();
+        let query_width = attention.num_heads() * head_dim;
+        let kv_width = attention.num_kv_heads() * head_dim;
+        let q_full = attn_test_matvec(q_w, 2 * query_width, hidden, input);
+        let key = attn_test_matvec(k_w, kv_width, hidden, input);
+        let value = attn_test_matvec(v_w, kv_width, hidden, input);
+        let prepared = prepare_qwen4_dense_attention_token(
+            rope,
+            attention,
+            q_norm,
+            k_norm,
+            &q_full,
+            key,
+            value,
+            position,
+            mrope_position,
+            mrope_sections,
+            fp16_kv_cache,
+        )
+        .expect("attention reference prepare");
+        let mut attended = attention
+            .forward_step(&prepared.query, &prepared.key, &prepared.value, cache)
+            .expect("attention reference forward_step");
+        apply_qwen4_attention_gates(&mut attended, &prepared.gates, head_dim);
+        attn_test_matvec(o_w, hidden, query_width, &attended)
+    }
+
+    fn attn_test_max_difference(actual: &[f32], expected: &[f32]) -> f32 {
+        actual
+            .iter()
+            .zip(expected)
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// End-to-end attention device-chain parity: a `Qwen4AttentionWeights`
+    /// layer whose q/k/v/o matrices all clear the default GPU dense threshold
+    /// runs the fused chain (asserted through `ATTN_DEVICE_CHAIN_RUNS`) and
+    /// matches the host reference output and the host KV-cache mirror for
+    /// plain RoPE, section-wise M-RoPE, fp16 KV rounding, and beyond the
+    /// initial device cache capacity (growth). Also checks that dense_rot
+    /// layers and invalid M-RoPE sections fall back to the unchanged host
+    /// path. Skipped without CUDA.
+    #[test]
+    fn attn_device_chain_matches_reference_forward_when_cuda_available() {
+        let backend = crate::cuda_backend::CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping CUDA attention device-chain parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        const HIDDEN: usize = 512;
+        const HEADS: usize = 8;
+        const KV_HEADS: usize = 8;
+        const HEAD_DIM: usize = 64;
+        const ROTARY: usize = 32;
+        const ROPE_BASE: f32 = 10_000.0;
+        const EPS: f32 = 1e-5;
+        const CONTEXT: usize = 80;
+        let query_width = HEADS * HEAD_DIM;
+        let kv_width = KV_HEADS * HEAD_DIM;
+        let q_w = attn_test_lcg(2 * query_width * HIDDEN, 0x51, 0.02);
+        let k_w = attn_test_lcg(kv_width * HIDDEN, 0x52, 0.05);
+        let v_w = attn_test_lcg(kv_width * HIDDEN, 0x53, 0.05);
+        let o_w = attn_test_lcg(HIDDEN * query_width, 0x54, 0.02);
+        let q_norm_w: Vec<f32> = (0..HEAD_DIM)
+            .map(|index| 1.0 + 0.1 * (index as f32 / HEAD_DIM as f32))
+            .collect();
+        let k_norm_w: Vec<f32> = (0..HEAD_DIM)
+            .map(|index| 1.0 - 0.1 * (index as f32 / HEAD_DIM as f32))
+            .collect();
+        let rope = Rope::new(HEAD_DIM, ROTARY, ROPE_BASE).expect("attention test rope");
+        let attention = Attention::new(HEADS, KV_HEADS, HEAD_DIM).expect("attention test heads");
+        let q_norm = RmsNorm::new(q_norm_w.clone(), EPS).expect("attention test q_norm");
+        let k_norm = RmsNorm::new(k_norm_w.clone(), EPS).expect("attention test k_norm");
+        let linear = |rows: usize, cols: usize, data: Vec<f32>| {
+            Linear::new(
+                Matrix::new(rows, cols, data).expect("attention test matrix"),
+                None,
+            )
+            .expect("attention test linear")
+        };
+        let build_weights = |rotated_dense: bool| Qwen4AttentionWeights {
+            q_proj: linear(2 * query_width, HIDDEN, q_w.clone()),
+            k_proj: linear(kv_width, HIDDEN, k_w.clone()),
+            v_proj: linear(kv_width, HIDDEN, v_w.clone()),
+            o_proj: linear(HIDDEN, query_width, o_w.clone()),
+            q_norm: RmsNorm::new(q_norm_w.clone(), EPS).expect("attention test q_norm"),
+            k_norm: RmsNorm::new(k_norm_w.clone(), EPS).expect("attention test k_norm"),
+            cache: KvCache::new(CONTEXT, KV_HEADS, HEAD_DIM).expect("attention test cache"),
+            rotated_dense,
+            qsa: None,
+            device_chain: None,
+        };
+        let mrope_sections: [usize; 3] = [8, 4, 4];
+        let cases: [(&str, Option<&[usize]>, bool, usize); 4] = [
+            ("plain", None, false, 3),
+            ("mrope", Some(&mrope_sections), false, 3),
+            ("fp16-kv", None, true, 3),
+            ("capacity-growth", None, false, 70),
+        ];
+        for (case_name, sections, fp16_kv_cache, tokens) in cases {
+            let mut weights = build_weights(false);
+            let mut reference_cache =
+                KvCache::new(CONTEXT, KV_HEADS, HEAD_DIM).expect("attention reference cache");
+            for token in 0..tokens {
+                let input = attn_test_lcg(HIDDEN, 0x9000 + token as u64, 1.0);
+                let mrope_position = if sections.is_some() {
+                    Qwen4Position3D::new(token, token / 2, token + 1)
+                } else {
+                    Qwen4Position3D::text(token)
+                };
+                let runs_before = ATTN_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+                let actual = forward_qwen4_attention(
+                    &rope,
+                    &attention,
+                    &mut weights,
+                    &input,
+                    token,
+                    mrope_position,
+                    sections,
+                    fp16_kv_cache,
+                )
+                .unwrap_or_else(|error| panic!("{case_name} token {token} chain: {error:?}"));
+                let runs_after = ATTN_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+                assert!(
+                    runs_after > runs_before,
+                    "{case_name} token {token}: device chain did not run (silent fallback)"
+                );
+                let expected = attn_test_reference(
+                    &rope,
+                    &attention,
+                    &q_norm,
+                    &k_norm,
+                    &q_w,
+                    &k_w,
+                    &v_w,
+                    &o_w,
+                    HIDDEN,
+                    &mut reference_cache,
+                    &input,
+                    token,
+                    mrope_position,
+                    sections,
+                    fp16_kv_cache,
+                );
+                let expected_f64: Vec<f64> =
+                    expected.iter().map(|&value| f64::from(value)).collect();
+                assert_close(
+                    &actual,
+                    &expected_f64,
+                    2e-3,
+                    &format!("{case_name} token {token} output"),
+                );
+                assert_eq!(
+                    weights.cache.len(),
+                    token + 1,
+                    "{case_name}: host KV mirror length"
+                );
+                let cache_diff =
+                    attn_test_max_difference(weights.cache.keys(), reference_cache.keys()).max(
+                        attn_test_max_difference(weights.cache.values(), reference_cache.values()),
+                    );
+                assert!(
+                    cache_diff <= 1e-3,
+                    "{case_name} token {token}: host KV mirror max diff {cache_diff:.3e}"
+                );
+                if token == 0 {
+                    println!(
+                        "attention chain {case_name}: output max diff vs reference = {:.3e}",
+                        actual
+                            .iter()
+                            .zip(&expected)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max)
+                    );
+                }
+            }
+            let chain = weights
+                .device_chain
+                .as_ref()
+                .expect("attention chain state");
+            assert_eq!(chain.device_len, tokens, "{case_name}: device cache length");
+            assert!(
+                chain.capacity >= tokens,
+                "{case_name}: device capacity {} below tokens {tokens}",
+                chain.capacity
+            );
+        }
+        // Chain -> host batch path -> chain: the batch path appends to the
+        // host KV cache (device mirror behind), and the next chain token must
+        // re-upload the host prefix before running.
+        {
+            let mut weights = build_weights(false);
+            let mut reference_cache =
+                KvCache::new(CONTEXT, KV_HEADS, HEAD_DIM).expect("attention reference cache");
+            for token in 0..2usize {
+                let input = attn_test_lcg(HIDDEN, 0xb000 + token as u64, 1.0);
+                let position = Qwen4Position3D::text(token);
+                let actual = forward_qwen4_attention(
+                    &rope,
+                    &attention,
+                    &mut weights,
+                    &input,
+                    token,
+                    position,
+                    None,
+                    false,
+                )
+                .expect("chain token before batch");
+                let expected = attn_test_reference(
+                    &rope,
+                    &attention,
+                    &q_norm,
+                    &k_norm,
+                    &q_w,
+                    &k_w,
+                    &v_w,
+                    &o_w,
+                    HIDDEN,
+                    &mut reference_cache,
+                    &input,
+                    token,
+                    position,
+                    None,
+                    false,
+                );
+                let expected_f64: Vec<f64> =
+                    expected.iter().map(|&value| f64::from(value)).collect();
+                assert_close(
+                    &actual,
+                    &expected_f64,
+                    2e-3,
+                    &format!("chain before batch token {token}"),
+                );
+            }
+            let batch_input = attn_test_lcg(HIDDEN, 0xb002, 1.0);
+            let batch_position = Qwen4Position3D::text(2);
+            let batch_out = forward_qwen4_attention_batch(
+                &rope,
+                &attention,
+                &mut weights,
+                std::slice::from_ref(&batch_input),
+                &[batch_position],
+                2,
+                None,
+                false,
+            )
+            .expect("host batch attention after chain");
+            let expected_batch = attn_test_reference(
+                &rope,
+                &attention,
+                &q_norm,
+                &k_norm,
+                &q_w,
+                &k_w,
+                &v_w,
+                &o_w,
+                HIDDEN,
+                &mut reference_cache,
+                &batch_input,
+                2,
+                batch_position,
+                None,
+                false,
+            );
+            let expected_batch_f64: Vec<f64> = expected_batch
+                .iter()
+                .map(|&value| f64::from(value))
+                .collect();
+            assert_close(
+                &batch_out[0],
+                &expected_batch_f64,
+                2e-3,
+                "host batch after chain token 2",
+            );
+            assert_eq!(weights.cache.len(), 3, "host cache after batch");
+            assert_eq!(
+                weights.device_chain.as_ref().expect("chain").device_len,
+                2,
+                "device mirror must be behind after the host batch path"
+            );
+            let chain_input = attn_test_lcg(HIDDEN, 0xb003, 1.0);
+            let chain_position = Qwen4Position3D::text(3);
+            let runs_before = ATTN_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+            let actual = forward_qwen4_attention(
+                &rope,
+                &attention,
+                &mut weights,
+                &chain_input,
+                3,
+                chain_position,
+                None,
+                false,
+            )
+            .expect("chain after host batch");
+            assert!(
+                ATTN_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed) > runs_before,
+                "chain after batch did not run"
+            );
+            let expected = attn_test_reference(
+                &rope,
+                &attention,
+                &q_norm,
+                &k_norm,
+                &q_w,
+                &k_w,
+                &v_w,
+                &o_w,
+                HIDDEN,
+                &mut reference_cache,
+                &chain_input,
+                3,
+                chain_position,
+                None,
+                false,
+            );
+            let expected_f64: Vec<f64> = expected.iter().map(|&value| f64::from(value)).collect();
+            assert_close(&actual, &expected_f64, 2e-3, "chain after batch token 3");
+            assert_eq!(weights.cache.len(), 4, "host cache after re-sync");
+            assert_eq!(
+                weights.device_chain.as_ref().expect("chain").device_len,
+                4,
+                "device mirror must be back in sync"
+            );
+        }
+        // dense_rot=1 layers keep the host path (FWHT128 input/output); the
+        // layer output must match a scalar reference built the same way.
+        {
+            let mut weights = build_weights(true);
+            let runs_before = ATTN_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+            let input = attn_test_lcg(HIDDEN, 0xa000, 1.0);
+            let actual = forward_qwen4_attention(
+                &rope,
+                &attention,
+                &mut weights,
+                &input,
+                0,
+                Qwen4Position3D::text(0),
+                None,
+                false,
+            )
+            .expect("dense_rot fallback attention");
+            assert_eq!(
+                ATTN_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed),
+                runs_before,
+                "dense_rot layer must not use the device chain"
+            );
+            let mut rotated_input = input.clone();
+            fwht128_in_place(&mut rotated_input, "attention_chain_test").expect("fwht input");
+            // Reference: FWHT128 input, projections/norm/RoPE/attention/gate,
+            // FWHT128 output, o_proj.
+            let attended_ref = {
+                let q_full = attn_test_matvec(&q_w, 2 * query_width, HIDDEN, &rotated_input);
+                let key = attn_test_matvec(&k_w, kv_width, HIDDEN, &rotated_input);
+                let value = attn_test_matvec(&v_w, kv_width, HIDDEN, &rotated_input);
+                let prepared = prepare_qwen4_dense_attention_token(
+                    &rope,
+                    &attention,
+                    &q_norm,
+                    &k_norm,
+                    &q_full,
+                    key,
+                    value,
+                    0,
+                    Qwen4Position3D::text(0),
+                    None,
+                    false,
+                )
+                .expect("dense_rot reference prepare");
+                let mut attended = attention
+                    .forward_step(
+                        &prepared.query,
+                        &prepared.key,
+                        &prepared.value,
+                        &mut KvCache::new(CONTEXT, KV_HEADS, HEAD_DIM).expect("cache"),
+                    )
+                    .expect("dense_rot reference attention");
+                apply_qwen4_attention_gates(&mut attended, &prepared.gates, HEAD_DIM);
+                fwht128_in_place(&mut attended, "attention_chain_test").expect("fwht output");
+                attended
+            };
+            let expected = attn_test_matvec(&o_w, HIDDEN, query_width, &attended_ref);
+            let expected_f64: Vec<f64> = expected.iter().map(|&value| f64::from(value)).collect();
+            assert_close(&actual, &expected_f64, 2e-3, "dense_rot fallback output");
+        }
+        // Invalid M-RoPE sections keep the host path's typed error and never
+        // touch the device chain.
+        {
+            let mut weights = build_weights(false);
+            let runs_before = ATTN_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed);
+            let input = attn_test_lcg(HIDDEN, 0xa100, 1.0);
+            let invalid_sections = [1usize, 2, 3];
+            let result = forward_qwen4_attention(
+                &rope,
+                &attention,
+                &mut weights,
+                &input,
+                0,
+                Qwen4Position3D::text(0),
+                Some(&invalid_sections),
+                false,
+            );
+            assert!(
+                result.is_err(),
+                "invalid M-RoPE sections must keep the reference error"
+            );
+            assert_eq!(
+                ATTN_DEVICE_CHAIN_RUNS.load(Ordering::Relaxed),
+                runs_before,
+                "invalid M-RoPE sections must not use the device chain"
+            );
+        }
     }
 
     /// The batched attention layer path must produce rows, dense/QSA cache

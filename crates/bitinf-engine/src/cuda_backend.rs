@@ -112,6 +112,8 @@ pub const CUDA_KERNEL_NAMES: &[&str] = &[
     "bi_moe_combine_device",
     "bi_expert_gate_up_batch_indexed",
     "bi_expert_down_batch_indexed",
+    "bi_attn_prepare_decode",
+    "bi_attn_decode_f32",
 ];
 
 /// C ABI symbols exported by the compiled CUDA launcher library and resolved
@@ -147,6 +149,8 @@ pub const CUDA_LAUNCHER_SYMBOLS: &[&str] = &[
     "bi_cuda_moe_step_device",
     "bi_cuda_moe_topk_device",
     "bi_cuda_moe_step_device_indirect",
+    "bi_cuda_attn_decode_step",
+    "bi_cuda_device_copy",
 ];
 
 /// Maximum number of routed experts one device-chain MoE step can combine.
@@ -199,6 +203,73 @@ pub struct MoeStepBuffers {
     pub shared_out_handle: u64,
     /// `[hidden]` f32 combined MoE output.
     pub combined_handle: u64,
+}
+
+/// Device handles of one fused attention decode step. All handles are
+/// caller-owned device buffers; `proj` holds the concatenated q/k/v projection
+/// output (`q_rows = 2 * num_heads * head_dim`, then `num_kv_heads * head_dim`
+/// k rows and the same number of v rows), `query`/`attended` hold
+/// `[num_heads, head_dim]` f32, `scores` holds `[num_heads, kv_capacity]` f32,
+/// `status` holds `[num_heads]` i32 softmax status words, `cache_k`/`cache_v`
+/// hold `[kv_capacity, num_kv_heads * head_dim]` f32, and `inv_freq` holds
+/// `base^(-2 * pair / rotary_dim)` for `pair < rotary_dim / 2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttnDecodeHandles {
+    pub q_proj: u64,
+    pub k_proj: u64,
+    pub v_proj: u64,
+    pub o_proj: u64,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub inv_freq: u64,
+    pub cache_k: u64,
+    pub cache_v: u64,
+    pub proj: u64,
+    pub query: u64,
+    pub attended: u64,
+    pub scores: u64,
+    pub status: u64,
+}
+
+/// Geometry and scalar parameters of one fused attention decode step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AttnDecodeGeometry {
+    pub hidden: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    /// Cache slot written by this step (also the query position for RoPE when
+    /// no M-RoPE sections are given); the attended history is `0..=position`.
+    pub position: usize,
+    /// Number of token slots in the device KV cache and score buffers.
+    pub kv_capacity: usize,
+    pub rms_eps: f32,
+    pub scale: f32,
+    /// Apply section-wise 3D M-RoPE (`mrope_sections` must have 3 sections
+    /// summing to `rotary_dim / 2`).
+    pub mrope: bool,
+    /// Round K/V to FP16 precision (round-to-nearest-even) before the append.
+    pub fp16_kv: bool,
+}
+
+/// One fused attention decode step: `[q|k|v]` quad GEMV -> QK RMSNorm +
+/// RoPE/M-RoPE + optional fp16 KV rounding + KV append -> GQA decode attention
+/// with sigmoid query gate -> o_proj GEMV. The call synchronizes once; `out`,
+/// `kv_slot_out` (`[k slot | v slot]`) and `status_out` (all zero on success)
+/// receive the host copies.
+pub struct AttnDecodeStep<'a> {
+    pub input: &'a [f32],
+    pub handles: AttnDecodeHandles,
+    pub geometry: AttnDecodeGeometry,
+    /// M-RoPE sections (at least 3, first three used); ignored when
+    /// `geometry.mrope` is false.
+    pub mrope_sections: &'a [usize],
+    /// `[temporal, height, width]` M-RoPE positions for this token.
+    pub mrope_positions: [usize; 3],
+    pub out: &'a mut [f32],
+    pub kv_slot_out: &'a mut [f32],
+    pub status_out: &'a mut [i32],
 }
 
 /// Typed failure of CUDA probing, validation, or device execution.
@@ -584,6 +655,49 @@ type MoeStepDeviceIndirectFn = unsafe extern "C" fn(
 ) -> c_int;
 
 #[cfg(any(unix, windows))]
+type AttnDecodeStepFn = unsafe extern "C" fn(
+    *const f32,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    f32,
+    f32,
+    c_int,
+    *const c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    *mut f32,
+    *mut f32,
+    *mut c_int,
+    *mut c_char,
+    usize,
+) -> c_int;
+
+#[cfg(any(unix, windows))]
+type DeviceCopyFn = unsafe extern "C" fn(u64, u64, usize, *mut c_char, usize) -> c_int;
+
+#[cfg(any(unix, windows))]
 #[derive(Clone, Copy)]
 struct CudaLaunchFns {
     load_module: unsafe extern "C" fn(*const c_void, *mut c_char, usize) -> c_int,
@@ -821,6 +935,8 @@ struct CudaLaunchFns {
     moe_step_device: MoeStepDeviceFn,
     moe_topk_device: MoeTopkDeviceFn,
     moe_step_device_indirect: MoeStepDeviceIndirectFn,
+    attn_decode_step: AttnDecodeStepFn,
+    device_copy: DeviceCopyFn,
     softmax_f32: unsafe extern "C" fn(*const f32, *mut f32, c_int, *mut c_char, usize) -> c_int,
     attention_f32: unsafe extern "C" fn(
         *const f32,
@@ -1042,6 +1158,8 @@ impl CudaDynamicRuntime {
                 moe_step_device: library.symbol("bi_cuda_moe_step_device")?,
                 moe_topk_device: library.symbol("bi_cuda_moe_topk_device")?,
                 moe_step_device_indirect: library.symbol("bi_cuda_moe_step_device_indirect")?,
+                attn_decode_step: library.symbol("bi_cuda_attn_decode_step")?,
+                device_copy: library.symbol("bi_cuda_device_copy")?,
             }
         })
     }
@@ -2666,6 +2784,210 @@ impl CudaDynamicRuntime {
         Ok(status)
     }
 
+    /// Run the fused single-token attention decode chain: Q/K/V quad GEMV with
+    /// device output -> QK RMSNorm + RoPE/M-RoPE + optional fp16 rounding + KV
+    /// append -> GQA decode attention + sigmoid query gate -> o_proj GEMV over
+    /// the device-resident attended vector. One synchronize, then the output,
+    /// the new KV cache slot and the per-head softmax status words return to
+    /// the host. A non-zero status word (the host `softmax` error) fails the
+    /// call so the caller runs the reference path and reports the same error.
+    fn attn_decode_step(&self, step: AttnDecodeStep<'_>) -> Result<(), CudaError> {
+        const OP: &str = "attn_decode_step";
+        let AttnDecodeStep {
+            input,
+            handles,
+            geometry,
+            mrope_sections,
+            mrope_positions,
+            out,
+            kv_slot_out,
+            status_out,
+        } = step;
+        if geometry.hidden == 0
+            || geometry.num_heads == 0
+            || geometry.num_kv_heads == 0
+            || geometry.head_dim == 0
+            || geometry.head_dim > 1024
+            || geometry.num_heads + geometry.num_kv_heads > 1024
+            || !geometry.num_heads.is_multiple_of(geometry.num_kv_heads)
+            || geometry.rotary_dim == 0
+            || geometry.rotary_dim > geometry.head_dim
+            || !geometry.rotary_dim.is_multiple_of(2)
+            || geometry.kv_capacity == 0
+            || geometry.position >= geometry.kv_capacity
+            || !geometry.rms_eps.is_finite()
+            || geometry.rms_eps <= 0.0
+            || !geometry.scale.is_finite()
+            || geometry.scale <= 0.0
+        {
+            return Err(CudaError::shape(
+                OP,
+                format!("invalid attention decode geometry: {geometry:?}"),
+            ));
+        }
+        let hidden = geometry.hidden;
+        let num_heads = geometry.num_heads;
+        let num_kv_heads = geometry.num_kv_heads;
+        let head_dim = geometry.head_dim;
+        let kv_width = num_kv_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| CudaError::shape(OP, "kv width overflow".to_string()))?;
+        if input.len() != hidden || out.len() != hidden {
+            return Err(CudaError::shape(
+                OP,
+                format!(
+                    "input has {} and output has {} values, expected {hidden}",
+                    input.len(),
+                    out.len()
+                ),
+            ));
+        }
+        if kv_slot_out.len() != 2 * kv_width || status_out.len() != num_heads {
+            return Err(CudaError::shape(
+                OP,
+                format!(
+                    "kv slot has {} values (expected {}) and status has {} words (expected {num_heads})",
+                    kv_slot_out.len(),
+                    2 * kv_width,
+                    status_out.len()
+                ),
+            ));
+        }
+        if handles.q_proj == 0
+            || handles.k_proj == 0
+            || handles.v_proj == 0
+            || handles.o_proj == 0
+            || handles.q_norm == 0
+            || handles.k_norm == 0
+            || handles.inv_freq == 0
+            || handles.cache_k == 0
+            || handles.cache_v == 0
+            || handles.proj == 0
+            || handles.query == 0
+            || handles.attended == 0
+            || handles.scores == 0
+            || handles.status == 0
+        {
+            return Err(CudaError::shape(
+                OP,
+                "device handles must be nonzero".to_string(),
+            ));
+        }
+        let to_i32 = |name: &str, value: usize| -> Result<c_int, CudaError> {
+            c_int::try_from(value)
+                .map_err(|_| CudaError::shape(OP, format!("{name} {value} exceeds i32")))
+        };
+        let hidden_i = to_i32("hidden", hidden)?;
+        let num_heads_i = to_i32("num_heads", num_heads)?;
+        let num_kv_heads_i = to_i32("num_kv_heads", num_kv_heads)?;
+        let head_dim_i = to_i32("head_dim", head_dim)?;
+        let rotary_dim_i = to_i32("rotary_dim", geometry.rotary_dim)?;
+        let position_i = to_i32("position", geometry.position)?;
+        let kv_capacity_i = to_i32("kv_capacity", geometry.kv_capacity)?;
+        let (mrope, sections, num_sections): (c_int, [c_int; 3], c_int) = if geometry.mrope {
+            if mrope_sections.len() < 3
+                || mrope_sections[..3]
+                    .iter()
+                    .any(|&value| value > c_int::MAX as usize)
+            {
+                return Err(CudaError::shape(
+                    OP,
+                    "M-RoPE needs at least three sections that fit i32".to_string(),
+                ));
+            }
+            let sections = [
+                mrope_sections[0] as c_int,
+                mrope_sections[1] as c_int,
+                mrope_sections[2] as c_int,
+            ];
+            if sections.iter().any(|&value| value < 0)
+                || sections.iter().map(|&value| value as i64).sum::<i64>()
+                    != (geometry.rotary_dim / 2) as i64
+            {
+                return Err(CudaError::shape(
+                    OP,
+                    "M-RoPE sections must be non-negative and sum to rotary_dim / 2".to_string(),
+                ));
+            }
+            (1, sections, 3)
+        } else {
+            (0, [0; 3], 0)
+        };
+        let mut positions = [0 as c_int; 3];
+        for (slot, &value) in positions.iter_mut().zip(&mrope_positions) {
+            *slot = to_i32("mrope position", value)?;
+        }
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.attn_decode_step)(
+                input.as_ptr(),
+                handles.q_proj,
+                handles.k_proj,
+                handles.v_proj,
+                handles.o_proj,
+                handles.q_norm,
+                handles.k_norm,
+                handles.inv_freq,
+                hidden_i,
+                num_heads_i,
+                num_kv_heads_i,
+                head_dim_i,
+                rotary_dim_i,
+                position_i,
+                kv_capacity_i,
+                geometry.rms_eps,
+                geometry.scale,
+                mrope,
+                sections.as_ptr(),
+                num_sections,
+                positions[0],
+                positions[1],
+                positions[2],
+                c_int::from(geometry.fp16_kv),
+                handles.cache_k,
+                handles.cache_v,
+                handles.proj,
+                handles.query,
+                handles.attended,
+                handles.scores,
+                handles.status,
+                out.as_mut_ptr(),
+                kv_slot_out.as_mut_ptr(),
+                status_out.as_mut_ptr(),
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(OP, code, &error_buffer));
+        }
+        Ok(())
+    }
+
+    /// Copy `bytes` bytes between two existing device buffers (cuMemcpyDtoD).
+    fn device_copy(&self, dst_handle: u64, src_handle: u64, bytes: usize) -> Result<(), CudaError> {
+        if dst_handle == 0 || src_handle == 0 || bytes == 0 {
+            return Err(CudaError::shape(
+                "device_copy",
+                "handles and byte length must be nonzero".to_string(),
+            ));
+        }
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.device_copy)(
+                dst_handle,
+                src_handle,
+                bytes,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error("device_copy", code, &error_buffer));
+        }
+        Ok(())
+    }
+
     fn rms_norm_f32(&self, input: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, CudaError> {
         let n = c_int::try_from(input.len()).map_err(|_| {
             CudaError::shape("rms_norm_f32", format!("n {} exceeds i32", input.len()))
@@ -2958,6 +3280,19 @@ impl CudaDynamicRuntime {
         _weights_out: &mut [f32],
     ) -> Result<u32, CudaError> {
         Err(Self::unavailable("moe_step_device_indirect"))
+    }
+
+    fn attn_decode_step(&self, _step: AttnDecodeStep<'_>) -> Result<(), CudaError> {
+        Err(Self::unavailable("attn_decode_step"))
+    }
+
+    fn device_copy(
+        &self,
+        _dst_handle: u64,
+        _src_handle: u64,
+        _bytes: usize,
+    ) -> Result<(), CudaError> {
+        Err(Self::unavailable("device_copy"))
     }
 
     fn rms_norm_f32(
@@ -3536,6 +3871,35 @@ impl CudaBackend {
             Some(device) => device
                 .runtime
                 .gemv_f32_device_input(handle, input_handle, rows, cols),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Run one fused single-token attention decode step (QKV device GEMV,
+    /// QK RMSNorm + RoPE/M-RoPE + optional fp16 rounding + KV append, GQA
+    /// decode attention + sigmoid query gate, o_proj device-input GEMV).
+    /// One synchronize inside; see [`AttnDecodeStep`].
+    pub fn attn_decode_step(&self, step: AttnDecodeStep<'_>) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.attn_decode_step(step),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Copy bytes between two existing device buffers (cuMemcpyDtoD, no
+    /// synchronize; ordered on the legacy default stream).
+    pub fn device_copy(
+        &self,
+        dst_handle: u64,
+        src_handle: u64,
+        bytes: usize,
+    ) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.device_copy(dst_handle, src_handle, bytes),
             None => Err(CudaError::Unavailable {
                 detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
             }),
@@ -4749,7 +5113,7 @@ mod tests {
                 "missing kernel {name}"
             );
         }
-        assert_eq!(CUDA_KERNEL_NAMES.len(), 26);
+        assert_eq!(CUDA_KERNEL_NAMES.len(), 28);
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_dual"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_quad"));
@@ -4777,6 +5141,10 @@ mod tests {
         assert!(CUDA_KERNEL_SOURCE.contains("bi_moe_combine_device"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_expert_gate_up_batch_indexed"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_expert_down_batch_indexed"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_attn_prepare_decode"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_attn_decode_f32"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_attn_decode_step"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_device_copy"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_route_device"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_step_device"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_cuda_moe_topk_device"));
@@ -5628,6 +5996,379 @@ mod tests {
             history_h,
         ] {
             let _ = backend.free_raw(handle);
+        }
+    }
+
+    /// Port of `round_f16` (`qwen4_engine.rs`): F32 -> IEEE binary16
+    /// round-to-nearest-even -> F32, used by the fp16 KV-cache reference.
+    #[allow(clippy::excessive_precision)]
+    fn attn_chain_round_f16(value: f32) -> f32 {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exponent = ((bits >> 23) & 0xff) as i32;
+        let mantissa = bits & 0x007f_ffff;
+        let half = if exponent == 0xff {
+            if mantissa == 0 {
+                sign | 0x7c00
+            } else {
+                let payload = (mantissa >> 13) as u16;
+                sign | 0x7c00 | payload.max(1)
+            }
+        } else {
+            let half_exponent = exponent - 127 + 15;
+            if half_exponent >= 0x1f {
+                sign | 0x7c00
+            } else if half_exponent <= 0 {
+                if half_exponent < -10 {
+                    sign
+                } else {
+                    let mantissa = mantissa | 0x0080_0000;
+                    let shift = (14 - half_exponent) as u32;
+                    let mut half_mantissa = mantissa >> shift;
+                    let remainder = mantissa & ((1u32 << shift) - 1);
+                    let halfway = 1u32 << (shift - 1);
+                    if remainder > halfway || (remainder == halfway && (half_mantissa & 1) == 1) {
+                        half_mantissa += 1;
+                    }
+                    sign | half_mantissa as u16
+                }
+            } else {
+                let mut half = ((half_exponent as u16) << 10) | ((mantissa >> 13) as u16);
+                let remainder = mantissa & 0x1fff;
+                if remainder > 0x1000 || (remainder == 0x1000 && (half & 1) == 1) {
+                    half = half.wrapping_add(1);
+                    if half & 0x7c00 == 0x7c00 {
+                        sign | 0x7c00
+                    } else {
+                        sign | half
+                    }
+                } else {
+                    sign | half
+                }
+            }
+        };
+        crate::tensors::f16_to_f32(half)
+    }
+
+    /// Host f32 reference for one single-token attention decode step in the
+    /// same operation order as `prepare_qwen4_dense_attention_token` +
+    /// `Attention::forward_step` + `apply_qwen4_attention_gates` + o_proj:
+    /// q/k/v projections, Q/K RMSNorm, half-split RoPE or section-wise
+    /// M-RoPE, optional fp16 KV rounding, KV append at `position`, GQA
+    /// scores/softmax/weighted sum, sigmoid query gate and o_proj matvec.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_chain_host_step(
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_base: f32,
+        position: usize,
+        mrope: bool,
+        sections: &[usize],
+        mrope_positions: [usize; 3],
+        fp16_kv: bool,
+        eps: f32,
+        scale: f32,
+        hidden: usize,
+        weights: (&[f32], &[f32], &[f32], &[f32]),
+        q_norm: &[f32],
+        k_norm: &[f32],
+        input: &[f32],
+        cache_k: &mut [f32],
+        cache_v: &mut [f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let (q_w, k_w, v_w, o_w) = weights;
+        let query_width = num_heads * head_dim;
+        let kv_width = num_kv_heads * head_dim;
+        let q_full = gdn_chain_matvec(q_w, 2 * query_width, hidden, input);
+        let mut key = gdn_chain_matvec(k_w, kv_width, hidden, input);
+        let mut value = gdn_chain_matvec(v_w, kv_width, hidden, input);
+        let mut query = Vec::with_capacity(query_width);
+        let mut gates = Vec::with_capacity(query_width);
+        for head in 0..num_heads {
+            let base = head * 2 * head_dim;
+            query.extend_from_slice(&q_full[base..base + head_dim]);
+            gates.extend_from_slice(&q_full[base + head_dim..base + 2 * head_dim]);
+        }
+        let rms = |values: &mut [f32], weight: &[f32]| {
+            for head in values.chunks_exact_mut(head_dim) {
+                let mut sum_sq = 0.0f32;
+                for &element in head.iter() {
+                    sum_sq += element * element;
+                }
+                let inv_rms = 1.0f32 / (sum_sq / head_dim as f32 + eps).sqrt();
+                for index in 0..head_dim {
+                    head[index] = head[index] * inv_rms * weight[index];
+                }
+            }
+        };
+        rms(&mut query, q_norm);
+        rms(&mut key, k_norm);
+        let half = rotary_dim / 2;
+        let rotate = |values: &mut [f32]| {
+            for head in values.chunks_exact_mut(head_dim) {
+                for pair in 0..half {
+                    let stream_position = if mrope {
+                        if pair < sections[0] {
+                            mrope_positions[0]
+                        } else if pair < sections[0] + sections[1] {
+                            mrope_positions[1]
+                        } else {
+                            mrope_positions[2]
+                        }
+                    } else {
+                        position
+                    };
+                    let exponent = -2.0 * pair as f32 / rotary_dim as f32;
+                    let angle = stream_position as f32 * rope_base.powf(exponent);
+                    let (sin, cos) = angle.sin_cos();
+                    let j = pair + half;
+                    let x_i = head[pair];
+                    let x_j = head[j];
+                    head[pair] = x_i * cos - x_j * sin;
+                    head[j] = x_i * sin + x_j * cos;
+                }
+            }
+        };
+        rotate(&mut query);
+        rotate(&mut key);
+        if fp16_kv {
+            for element in key.iter_mut() {
+                *element = attn_chain_round_f16(*element);
+            }
+            for element in value.iter_mut() {
+                *element = attn_chain_round_f16(*element);
+            }
+        }
+        let start = position * kv_width;
+        cache_k[start..start + kv_width].copy_from_slice(&key);
+        cache_v[start..start + kv_width].copy_from_slice(&value);
+        let history_len = position + 1;
+        let group_size = num_heads / num_kv_heads;
+        let mut attended = vec![0.0f32; query_width];
+        let mut logits = Vec::with_capacity(history_len);
+        for head in 0..num_heads {
+            let kv_head = head / group_size;
+            logits.clear();
+            for pos in 0..history_len {
+                let k_base = pos * kv_width + kv_head * head_dim;
+                let mut acc = 0.0f32;
+                for d in 0..head_dim {
+                    acc += query[head * head_dim + d] * cache_k[k_base + d];
+                }
+                logits.push(acc * scale);
+            }
+            let mut max = logits[0];
+            for &logit in &logits[1..] {
+                if logit > max {
+                    max = logit;
+                }
+            }
+            let mut sum = 0.0f32;
+            let mut probabilities = Vec::with_capacity(history_len);
+            for &logit in &logits {
+                let e = (logit - max).exp();
+                sum += e;
+                probabilities.push(e);
+            }
+            for probability in &mut probabilities {
+                *probability /= sum;
+            }
+            for (pos, &probability) in probabilities.iter().enumerate() {
+                let v_base = pos * kv_width + kv_head * head_dim;
+                for d in 0..head_dim {
+                    attended[head * head_dim + d] += probability * cache_v[v_base + d];
+                }
+            }
+        }
+        for head in 0..num_heads {
+            for d in 0..head_dim {
+                let gate = gates[head * head_dim + d];
+                attended[head * head_dim + d] *= 1.0 / (1.0 + (-gate).exp());
+            }
+        }
+        let out = gdn_chain_matvec(o_w, hidden, query_width, &attended);
+        (out, key, value)
+    }
+
+    /// Device parity for the fused single-token attention decode chain
+    /// (`bi_cuda_attn_decode_step`): q/k/v quad GEMV with device output ->
+    /// QK RMSNorm + RoPE / section-wise M-RoPE + optional fp16 KV rounding +
+    /// KV append -> GQA decode attention + sigmoid query gate -> o_proj GEMV
+    /// over the device-resident attended vector, across three tokens (history
+    /// 1..3) and four geometries/modes. Skipped when no CUDA device/launcher/
+    /// module is available.
+    #[test]
+    fn attn_decode_chain_matches_host_reference_when_cuda_available() {
+        let backend = CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping CUDA attention decode-chain parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        const HIDDEN: usize = 32;
+        const EPS: f32 = 1e-5;
+        const ROPE_BASE: f32 = 10_000.0;
+        const CAPACITY: usize = 8;
+        const MR_SECTIONS: [usize; 3] = [2, 2, 0];
+        let cases: [(&str, usize, usize, usize, usize, Option<&[usize]>, bool); 4] = [
+            ("gqa-plain", 4, 2, 16, 8, None, false),
+            ("gqa-mrope", 4, 2, 16, 8, Some(&MR_SECTIONS), false),
+            ("gqa-fp16-kv", 4, 2, 16, 16, None, true),
+            ("mha-small", 2, 2, 8, 8, None, false),
+        ];
+        for (label, num_heads, num_kv_heads, head_dim, rotary_dim, mrope_sections, fp16_kv) in cases
+        {
+            let query_width = num_heads * head_dim;
+            let kv_width = num_kv_heads * head_dim;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let q_w = gdn_chain_lcg(2 * query_width * HIDDEN, 0x211, 0.2);
+            let k_w = gdn_chain_lcg(kv_width * HIDDEN, 0x212, 0.2);
+            let v_w = gdn_chain_lcg(kv_width * HIDDEN, 0x213, 0.2);
+            let o_w = gdn_chain_lcg(HIDDEN * query_width, 0x214, 0.2);
+            let q_norm: Vec<f32> = (0..head_dim)
+                .map(|index| 1.0 + 0.2 * (index as f32 / head_dim as f32))
+                .collect();
+            let k_norm: Vec<f32> = (0..head_dim)
+                .map(|index| 1.0 - 0.1 * (index as f32 / head_dim as f32))
+                .collect();
+            let inv_freq: Vec<f32> = (0..rotary_dim / 2)
+                .map(|pair| ROPE_BASE.powf(-2.0 * pair as f32 / rotary_dim as f32))
+                .collect();
+            let q_h = gdn_chain_upload(&backend, &q_w);
+            let k_h = gdn_chain_upload(&backend, &k_w);
+            let v_h = gdn_chain_upload(&backend, &v_w);
+            let o_h = gdn_chain_upload(&backend, &o_w);
+            let q_norm_h = gdn_chain_upload(&backend, &q_norm);
+            let k_norm_h = gdn_chain_upload(&backend, &k_norm);
+            let inv_freq_h = gdn_chain_upload(&backend, &inv_freq);
+            let proj_h = gdn_chain_upload(&backend, &vec![0.0f32; 2 * query_width + 2 * kv_width]);
+            let query_h = gdn_chain_upload(&backend, &vec![0.0f32; query_width]);
+            let attended_h = gdn_chain_upload(&backend, &vec![0.0f32; query_width]);
+            let scores_h = gdn_chain_upload(&backend, &vec![0.0f32; num_heads * CAPACITY]);
+            let status_h = backend
+                .upload_raw(&vec![0u8; num_heads * std::mem::size_of::<i32>()])
+                .expect("upload attention status");
+            let mut cache_k = vec![0.0f32; CAPACITY * kv_width];
+            let mut cache_v = vec![0.0f32; CAPACITY * kv_width];
+            let cache_k_h = gdn_chain_upload(&backend, &cache_k);
+            let cache_v_h = gdn_chain_upload(&backend, &cache_v);
+            for token in 0..3usize {
+                let position = token;
+                let input = gdn_chain_lcg(HIDDEN, 0x777 + token as u64, 1.0);
+                let mrope_positions = if mrope_sections.is_some() {
+                    [position, position / 2 + 1, position + 2]
+                } else {
+                    [position; 3]
+                };
+                let mut out = vec![0.0f32; HIDDEN];
+                let mut kv_slot = vec![0.0f32; 2 * kv_width];
+                let mut status = vec![0i32; num_heads];
+                backend
+                    .attn_decode_step(AttnDecodeStep {
+                        input: &input,
+                        handles: AttnDecodeHandles {
+                            q_proj: q_h,
+                            k_proj: k_h,
+                            v_proj: v_h,
+                            o_proj: o_h,
+                            q_norm: q_norm_h,
+                            k_norm: k_norm_h,
+                            inv_freq: inv_freq_h,
+                            cache_k: cache_k_h,
+                            cache_v: cache_v_h,
+                            proj: proj_h,
+                            query: query_h,
+                            attended: attended_h,
+                            scores: scores_h,
+                            status: status_h,
+                        },
+                        geometry: AttnDecodeGeometry {
+                            hidden: HIDDEN,
+                            num_heads,
+                            num_kv_heads,
+                            head_dim,
+                            rotary_dim,
+                            position,
+                            kv_capacity: CAPACITY,
+                            rms_eps: EPS,
+                            scale,
+                            mrope: mrope_sections.is_some(),
+                            fp16_kv,
+                        },
+                        mrope_sections: mrope_sections.unwrap_or(&[]),
+                        mrope_positions,
+                        out: &mut out,
+                        kv_slot_out: &mut kv_slot,
+                        status_out: &mut status,
+                    })
+                    .unwrap_or_else(|error| panic!("{label} token {token}: {error}"));
+                assert_eq!(status, vec![0i32; num_heads], "{label}: status");
+                let (expected, expected_k, expected_v) = attn_chain_host_step(
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    rotary_dim,
+                    ROPE_BASE,
+                    position,
+                    mrope_sections.is_some(),
+                    mrope_sections.unwrap_or(&[]),
+                    mrope_positions,
+                    fp16_kv,
+                    EPS,
+                    scale,
+                    HIDDEN,
+                    (&q_w, &k_w, &v_w, &o_w),
+                    &q_norm,
+                    &k_norm,
+                    &input,
+                    &mut cache_k,
+                    &mut cache_v,
+                );
+                assert_f32_close(
+                    &out,
+                    &expected,
+                    1e-4,
+                    &format!("attention chain {label} token {token} output"),
+                );
+                assert_f32_close(
+                    &kv_slot[..kv_width],
+                    &expected_k,
+                    1e-5,
+                    &format!("attention chain {label} token {token} k slot"),
+                );
+                assert_f32_close(
+                    &kv_slot[kv_width..],
+                    &expected_v,
+                    1e-5,
+                    &format!("attention chain {label} token {token} v slot"),
+                );
+                let mut device_k = vec![0.0f32; CAPACITY * kv_width];
+                let mut device_v = vec![0.0f32; CAPACITY * kv_width];
+                gdn_chain_download(&backend, cache_k_h, &mut device_k);
+                gdn_chain_download(&backend, cache_v_h, &mut device_v);
+                assert_f32_close(
+                    &device_k[(position * kv_width)..((position + 1) * kv_width)],
+                    &expected_k,
+                    1e-5,
+                    &format!("attention chain {label} token {token} device k slot"),
+                );
+                assert_f32_close(
+                    &device_v[(position * kv_width)..((position + 1) * kv_width)],
+                    &expected_v,
+                    1e-5,
+                    &format!("attention chain {label} token {token} device v slot"),
+                );
+            }
+            for handle in [
+                q_h, k_h, v_h, o_h, q_norm_h, k_norm_h, inv_freq_h, proj_h, query_h, attended_h,
+                scores_h, status_h, cache_k_h, cache_v_h,
+            ] {
+                let _ = backend.free_raw(handle);
+            }
         }
     }
 

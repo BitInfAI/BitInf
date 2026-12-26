@@ -1818,6 +1818,282 @@ extern "C" __global__ void bi_expert_down_batch_indexed(
     }
 }
 
+// Round an F32 value to FP16 precision (IEEE binary16, round-to-nearest-even)
+// and widen it back to F32, porting `round_f16` / `f32_to_f16_bits` from
+// qwen4_engine.rs bit for bit. Used for the optional q4lite fp16 KV-cache
+// contract: K/V are rounded before the cache append while attention arithmetic
+// stays F32.
+__device__ inline float bi_attn_round_f16(float value) {
+    unsigned int bits = __float_as_uint(value);
+    unsigned int sign = (bits >> 16) & 0x8000u;
+    int exponent = (int)((bits >> 23) & 0xffu);
+    unsigned int mantissa = bits & 0x007fffffu;
+    unsigned int half_bits;
+    if (exponent == 0xff) {
+        if (mantissa == 0u) {
+            half_bits = sign | 0x7c00u;
+        } else {
+            unsigned int payload = mantissa >> 13;
+            half_bits = sign | 0x7c00u | (payload > 1u ? payload : 1u);
+        }
+    } else {
+        int half_exponent = exponent - 127 + 15;
+        if (half_exponent >= 0x1f) {
+            half_bits = sign | 0x7c00u;
+        } else if (half_exponent <= 0) {
+            if (half_exponent < -10) {
+                half_bits = sign;
+            } else {
+                mantissa |= 0x00800000u;
+                unsigned int shift = (unsigned int)(14 - half_exponent);
+                unsigned int half_mantissa = mantissa >> shift;
+                unsigned int remainder = mantissa & ((1u << shift) - 1u);
+                unsigned int halfway = 1u << (shift - 1u);
+                if (remainder > halfway || (remainder == halfway && (half_mantissa & 1u) == 1u)) {
+                    half_mantissa += 1u;
+                }
+                half_bits = sign | half_mantissa;
+            }
+        } else {
+            unsigned int half = ((unsigned int)half_exponent << 10) | (mantissa >> 13);
+            unsigned int remainder = mantissa & 0x1fffu;
+            if (remainder > 0x1000u || (remainder == 0x1000u && (half & 1u) == 1u)) {
+                half += 1u;
+                half_bits = (half & 0x7c00u) == 0x7c00u ? (sign | 0x7c00u) : (sign | half);
+            } else {
+                half_bits = sign | half;
+            }
+        }
+    }
+    // f16_to_f32 (tensors.rs): exact widening, subnormals via mantissa * 2^-24.
+    unsigned int s = (half_bits & 0x8000u) << 16;
+    unsigned int exp5 = (half_bits >> 10) & 0x1fu;
+    unsigned int man = half_bits & 0x03ffu;
+    if (exp5 == 0x1fu) {
+        return __uint_as_float(s | 0x7f800000u | (man << 13));
+    }
+    if (exp5 == 0u) {
+        float magnitude = (float)man * __uint_as_float(0x33800000u);
+        return s != 0u ? -magnitude : magnitude;
+    }
+    return __uint_as_float(s | ((exp5 + 112u) << 23) | (man << 13));
+}
+
+// Attention decode chain, kernel 1: per-head Q/K RMSNorm + RoPE (or section-
+// wise M-RoPE) + optional fp16 K/V rounding + KV-cache append at `position`.
+// One thread owns one query head (block t < num_heads) or one KV head
+// (t >= num_heads). Every loop follows the host reference order exactly:
+// descending-free ascending mean-square accumulation, `x * inv_rms * weight`,
+// then half-split rotary pairs `(pair, pair + rotary_dim/2)` driven by the
+// per-pair stream position and the host-precomputed `base^(-2*pair/rotary_dim)`
+// inverse frequency. Query gates stay untouched in the projection buffer
+// (`proj` rows are `[query | gate]` per head).
+extern "C" __global__ void bi_attn_prepare_decode(
+    const float *proj,
+    const float *q_norm_weight,
+    const float *k_norm_weight,
+    const float *inv_freq,
+    float *query_out,
+    float *cache_k,
+    float *cache_v,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    int position,
+    int kv_capacity,
+    int mrope,
+    int section0,
+    int section1,
+    int section2,
+    int mrope0,
+    int mrope1,
+    int mrope2,
+    int fp16_kv,
+    float rms_eps)
+{
+    int t = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = num_heads + num_kv_heads;
+    if (t >= total) {
+        return;
+    }
+    int half = rotary_dim / 2;
+    int kv_width = num_kv_heads * head_dim;
+    if (t < num_heads) {
+        int head = t;
+        const float *src = proj + (long long)head * 2 * head_dim;
+        float *dst = query_out + (long long)head * head_dim;
+        float sum_sq = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            float v = src[d];
+            sum_sq = __fadd_rn(sum_sq, __fmul_rn(v, v));
+        }
+        float inv_rms = 1.0f / sqrtf(__fadd_rn(__fdiv_rn(sum_sq, (float)head_dim), rms_eps));
+        for (int d = 0; d < head_dim; ++d) {
+            dst[d] = __fmul_rn(__fmul_rn(src[d], inv_rms), q_norm_weight[d]);
+        }
+        for (int pair = 0; pair < half; ++pair) {
+            int stream_position = position;
+            if (mrope != 0) {
+                if (pair < section0) {
+                    stream_position = mrope0;
+                } else if (pair < section0 + section1) {
+                    stream_position = mrope1;
+                } else {
+                    stream_position = mrope2;
+                }
+            }
+            float angle = __fmul_rn((float)stream_position, inv_freq[pair]);
+            float sine;
+            float cosine;
+            sincosf(angle, &sine, &cosine);
+            int j = pair + half;
+            float x_i = dst[pair];
+            float x_j = dst[j];
+            dst[pair] = __fsub_rn(__fmul_rn(x_i, cosine), __fmul_rn(x_j, sine));
+            dst[j] = __fadd_rn(__fmul_rn(x_i, sine), __fmul_rn(x_j, cosine));
+        }
+    } else {
+        int head = t - num_heads;
+        const float *k_src =
+            proj + (long long)num_heads * 2 * head_dim + (long long)head * head_dim;
+        const float *v_src = k_src + kv_width;
+        float *k_slot = cache_k + (long long)position * kv_width + (long long)head * head_dim;
+        float *v_slot = cache_v + (long long)position * kv_width + (long long)head * head_dim;
+        float sum_sq = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            float v = k_src[d];
+            sum_sq = __fadd_rn(sum_sq, __fmul_rn(v, v));
+        }
+        float inv_rms = 1.0f / sqrtf(__fadd_rn(__fdiv_rn(sum_sq, (float)head_dim), rms_eps));
+        for (int pair = 0; pair < half; ++pair) {
+            float x_i = __fmul_rn(__fmul_rn(k_src[pair], inv_rms), k_norm_weight[pair]);
+            float x_j = __fmul_rn(__fmul_rn(k_src[pair + half], inv_rms), k_norm_weight[pair + half]);
+            int stream_position = position;
+            if (mrope != 0) {
+                if (pair < section0) {
+                    stream_position = mrope0;
+                } else if (pair < section0 + section1) {
+                    stream_position = mrope1;
+                } else {
+                    stream_position = mrope2;
+                }
+            }
+            float angle = __fmul_rn((float)stream_position, inv_freq[pair]);
+            float sine;
+            float cosine;
+            sincosf(angle, &sine, &cosine);
+            float y_i = __fsub_rn(__fmul_rn(x_i, cosine), __fmul_rn(x_j, sine));
+            float y_j = __fadd_rn(__fmul_rn(x_i, sine), __fmul_rn(x_j, cosine));
+            if (fp16_kv != 0) {
+                y_i = bi_attn_round_f16(y_i);
+                y_j = bi_attn_round_f16(y_j);
+            }
+            k_slot[pair] = y_i;
+            k_slot[pair + half] = y_j;
+        }
+        for (int d = rotary_dim; d < head_dim; ++d) {
+            float y = __fmul_rn(__fmul_rn(k_src[d], inv_rms), k_norm_weight[d]);
+            if (fp16_kv != 0) {
+                y = bi_attn_round_f16(y);
+            }
+            k_slot[d] = y;
+        }
+        for (int d = 0; d < head_dim; ++d) {
+            float v = v_src[d];
+            if (fp16_kv != 0) {
+                v = bi_attn_round_f16(v);
+            }
+            v_slot[d] = v;
+        }
+    }
+}
+
+// Attention decode chain, kernel 2: causal single-query GQA decode attention
+// over the device KV cache (positions 0..history_len-1, the appended current
+// token included), then the sigmoid query gate. One block per query head; the
+// KV head is `head / (num_heads / num_kv_heads)`. Per position the dot product
+// runs in ascending d with unfused mul/add (matching the host scalar order),
+// the max/exp/sum softmax runs in ascending position order in thread 0, and
+// the weighted sum runs in ascending position order per output element. A
+// non-finite/non-positive softmax sum (the host `softmax` error) sets this
+// head's status word to 1 and leaves the output untouched.
+extern "C" __global__ void bi_attn_decode_f32(
+    const float *query,
+    const float *proj,
+    const float *cache_k,
+    const float *cache_v,
+    float *scores,
+    float *out,
+    int *status,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int kv_capacity,
+    int history_len,
+    float scale)
+{
+    int head = (int)blockIdx.x;
+    if (head >= num_heads) {
+        return;
+    }
+    int group = num_heads / num_kv_heads;
+    int kv_head = head / group;
+    int kv_width = num_kv_heads * head_dim;
+    const float *q_head = query + (long long)head * head_dim;
+    float *head_scores = scores + (long long)head * kv_capacity;
+    for (int position = (int)threadIdx.x; position < history_len; position += (int)blockDim.x) {
+        const float *k_head =
+            cache_k + (long long)position * kv_width + (long long)kv_head * head_dim;
+        float acc = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            acc = __fadd_rn(acc, __fmul_rn(q_head[d], k_head[d]));
+        }
+        head_scores[position] = __fmul_rn(acc, scale);
+    }
+    __syncthreads();
+    __shared__ int softmax_status;
+    if (threadIdx.x == 0) {
+        float max = head_scores[0];
+        for (int position = 1; position < history_len; ++position) {
+            float value = head_scores[position];
+            if (value > max) {
+                max = value;
+            }
+        }
+        float sum = 0.0f;
+        for (int position = 0; position < history_len; ++position) {
+            float e = expf(head_scores[position] - max);
+            head_scores[position] = e;
+            sum = __fadd_rn(sum, e);
+        }
+        if (!isfinite(sum) || !(sum > 0.0f)) {
+            softmax_status = 1;
+            status[head] = 1;
+        } else {
+            softmax_status = 0;
+            status[head] = 0;
+            for (int position = 0; position < history_len; ++position) {
+                head_scores[position] = __fdiv_rn(head_scores[position], sum);
+            }
+        }
+    }
+    __syncthreads();
+    if (softmax_status != 0) {
+        return;
+    }
+    for (int d = (int)threadIdx.x; d < head_dim; d += (int)blockDim.x) {
+        float acc = 0.0f;
+        for (int position = 0; position < history_len; ++position) {
+            float v = cache_v[(long long)position * kv_width + (long long)kv_head * head_dim + d];
+            acc = __fadd_rn(acc, __fmul_rn(head_scores[position], v));
+        }
+        float gate = proj[(long long)head * 2 * head_dim + head_dim + d];
+        float sig = 1.0f / (1.0f + expf(-gate));
+        out[(long long)head * head_dim + d] = __fmul_rn(acc, sig);
+    }
+}
+
 #ifndef __CUDA_ARCH__
 // Host-side C ABI launchers (CUDA Driver API).
 //
@@ -1843,6 +2119,7 @@ extern "C" __global__ void bi_expert_down_batch_indexed(
 #define BI_LAUNCH_ERR_DRIVER -3
 #define BI_LAUNCH_ERR_ALLOC -4
 #define BI_LAUNCH_ERR_SHAPE -5
+#define BI_LAUNCH_ERR_NUMERIC -6
 
 namespace {
 struct BiCudaState {
@@ -1873,6 +2150,8 @@ struct BiCudaState {
     CUfunction moe_combine_device;
     CUfunction expert_gate_up_indexed;
     CUfunction expert_down_indexed;
+    CUfunction attn_prepare;
+    CUfunction attn_decode;
     CUdevice device;
     CUcontext context;
     CUdeviceptr scratch_in;
@@ -1930,6 +2209,8 @@ void bi_cuda_reset_functions() {
     bi_cuda_state.moe_combine_device = nullptr;
     bi_cuda_state.expert_gate_up_indexed = nullptr;
     bi_cuda_state.expert_down_indexed = nullptr;
+    bi_cuda_state.attn_prepare = nullptr;
+    bi_cuda_state.attn_decode = nullptr;
 }
 
 int bi_cuda_ensure_context(char *errbuf, size_t errlen) {
@@ -2047,7 +2328,7 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         bi_cuda_unload_module();
         return failure;
     }
-    const char *names[26] = {
+    const char *names[28] = {
         "bi_gemv_f32",
         "bi_matmul_f32",
         "bi_gemv_quant_raw",
@@ -2074,8 +2355,10 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         "bi_moe_combine_device",
         "bi_expert_gate_up_batch_indexed",
         "bi_expert_down_batch_indexed",
+        "bi_attn_prepare_decode",
+        "bi_attn_decode_f32",
     };
-    CUfunction *slots[26] = {
+    CUfunction *slots[28] = {
         &bi_cuda_state.gemv,
         &bi_cuda_state.matmul,
         &bi_cuda_state.quant_gemv,
@@ -2102,8 +2385,10 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         &bi_cuda_state.moe_combine_device,
         &bi_cuda_state.expert_gate_up_indexed,
         &bi_cuda_state.expert_down_indexed,
+        &bi_cuda_state.attn_prepare,
+        &bi_cuda_state.attn_decode,
     };
-    for (int i = 0; i < 26; ++i) {
+    for (int i = 0; i < 28; ++i) {
         result = cuModuleGetFunction(slots[i], bi_cuda_state.module, names[i]);
         if (result != CUDA_SUCCESS) {
             int failure = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, names[i], result);
@@ -3424,6 +3709,215 @@ extern "C" int bi_cuda_moe_step_device_indirect(
     if (result == CUDA_SUCCESS) result = cuMemcpyDtoH(status_out, d_status, sizeof(unsigned int));
     if (result != CUDA_SUCCESS) {
         return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(moe indirect out)", result);
+    }
+    return BI_LAUNCH_OK;
+}
+
+// Single-token attention decode chain: q/k/v quad GEMV into `proj_handle`
+// (q rows `[query | gate]` per head, then k rows, then v rows) -> per-head
+// QK RMSNorm + RoPE/M-RoPE + optional fp16 KV rounding + KV-cache append ->
+// GQA decode attention + sigmoid query gate into `attended_handle` -> o_proj
+// GEMV reading the device-resident attended vector. All launches are ordered
+// on the legacy default stream; exactly one `cuCtxSynchronize` happens at the
+// end, followed by D2H copies of the output, the new K/V cache slot and the
+// per-head softmax status words. A non-finite/non-positive softmax sum makes
+// this call return BI_LAUNCH_ERR_NUMERIC so the caller runs the host reference
+// path, which reports the same error and advances the host cache.
+extern "C" int bi_cuda_attn_decode_step(
+    const float *input,
+    unsigned long long q_proj,
+    unsigned long long k_proj,
+    unsigned long long v_proj,
+    unsigned long long o_proj,
+    unsigned long long q_norm_handle,
+    unsigned long long k_norm_handle,
+    unsigned long long inv_freq_handle,
+    int hidden,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    int position,
+    int kv_capacity,
+    float rms_eps,
+    float scale,
+    int mrope,
+    const int *sections,
+    int num_sections,
+    int pos0,
+    int pos1,
+    int pos2,
+    int fp16_kv,
+    unsigned long long cache_k_handle,
+    unsigned long long cache_v_handle,
+    unsigned long long proj_handle,
+    unsigned long long query_handle,
+    unsigned long long attended_handle,
+    unsigned long long scores_handle,
+    unsigned long long status_handle,
+    float *out,
+    float *kv_slot_out,
+    int *status_out,
+    char *errbuf,
+    size_t errlen)
+{
+    if (bi_cuda_state.attn_prepare == nullptr || bi_cuda_state.attn_decode == nullptr ||
+        bi_cuda_state.gemv == nullptr || bi_cuda_state.gemv_quad == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA attention decode kernels are not loaded");
+    }
+    if (input == nullptr || q_proj == 0 || k_proj == 0 || v_proj == 0 || o_proj == 0 ||
+        q_norm_handle == 0 || k_norm_handle == 0 || inv_freq_handle == 0 ||
+        cache_k_handle == 0 || cache_v_handle == 0 || proj_handle == 0 ||
+        query_handle == 0 || attended_handle == 0 || scores_handle == 0 ||
+        status_handle == 0 || out == nullptr || kv_slot_out == nullptr ||
+        status_out == nullptr || hidden <= 0 || num_heads <= 0 || num_kv_heads <= 0 ||
+        num_heads % num_kv_heads != 0 || head_dim <= 0 || head_dim > 1024 ||
+        num_heads + num_kv_heads > 1024 ||
+        rotary_dim <= 0 || rotary_dim > head_dim || (rotary_dim & 1) != 0 ||
+        position < 0 || kv_capacity <= 0 || position >= kv_capacity ||
+        !(rms_eps > 0.0f) || !(scale > 0.0f) ||
+        (mrope != 0 && (sections == nullptr || num_sections < 3))) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_attn_decode_step: invalid arguments");
+    }
+    const long long q_rows_ll = 2LL * (long long)num_heads * (long long)head_dim;
+    const long long kv_rows_ll = (long long)num_kv_heads * (long long)head_dim;
+    const long long total_rows_ll = q_rows_ll + 2LL * kv_rows_ll;
+    if (hidden > 2147483647 || total_rows_ll > 2147483647LL || kv_rows_ll > 2147483647LL) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_attn_decode_step: shape exceeds i32");
+    }
+    int section0 = 0, section1 = 0, section2 = 0;
+    if (mrope != 0) {
+        section0 = sections[0];
+        section1 = sections[1];
+        section2 = sections[2];
+        if (section0 < 0 || section1 < 0 || section2 < 0 ||
+            section0 + section1 + section2 != rotary_dim / 2) {
+            return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_attn_decode_step: invalid M-RoPE sections");
+        }
+    }
+    if (pos0 < 0 || pos1 < 0 || pos2 < 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_attn_decode_step: invalid M-RoPE positions");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    const size_t input_bytes = (size_t)hidden * sizeof(float);
+    int status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_in, &bi_cuda_state.scratch_in_bytes,
+                                        input_bytes, "scratch attn input", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_out, &bi_cuda_state.scratch_out_bytes,
+                                    input_bytes, "scratch attn output", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    CUdeviceptr d_input = bi_cuda_state.scratch_in;
+    CUdeviceptr d_out = bi_cuda_state.scratch_out;
+    CUresult result = cuMemcpyHtoD(d_input, input, input_bytes);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(attn input)", result);
+    }
+    // 1) Q/K/V projections: q rows (query+gate per head), then k rows, then v rows.
+    CUdeviceptr d_q = (CUdeviceptr)q_proj;
+    CUdeviceptr d_k = (CUdeviceptr)k_proj;
+    CUdeviceptr d_v = (CUdeviceptr)v_proj;
+    CUdeviceptr d_zero = 0;
+    CUdeviceptr d_proj = (CUdeviceptr)proj_handle;
+    int q_rows = (int)q_rows_ll;
+    int kv_rows = (int)kv_rows_ll;
+    int zero_rows = 0;
+    void *gemv_params[] = {&d_q, &d_k, &d_v, &d_zero, &d_input, &d_proj,
+                           &q_rows, &kv_rows, &kv_rows, &zero_rows, &hidden};
+    result = cuLaunchKernel(bi_cuda_state.gemv_quad, (unsigned int)total_rows_ll, 1, 1,
+                            256, 1, 1, 256 * sizeof(float), nullptr, gemv_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(attn qkv gemv)", result);
+    }
+    // 2) Q/K norm + RoPE/M-RoPE + fp16 rounding + KV append into the cache slot.
+    CUdeviceptr d_qnorm = (CUdeviceptr)q_norm_handle;
+    CUdeviceptr d_knorm = (CUdeviceptr)k_norm_handle;
+    CUdeviceptr d_inv_freq = (CUdeviceptr)inv_freq_handle;
+    CUdeviceptr d_query = (CUdeviceptr)query_handle;
+    CUdeviceptr d_cache_k = (CUdeviceptr)cache_k_handle;
+    CUdeviceptr d_cache_v = (CUdeviceptr)cache_v_handle;
+    void *prepare_params[] = {&d_proj, &d_qnorm, &d_knorm, &d_inv_freq, &d_query,
+                              &d_cache_k, &d_cache_v, &num_heads, &num_kv_heads, &head_dim,
+                              &rotary_dim, &position, &kv_capacity, &mrope, &section0,
+                              &section1, &section2, &pos0, &pos1, &pos2, &fp16_kv, &rms_eps};
+    int total_heads = num_heads + num_kv_heads;
+    result = cuLaunchKernel(bi_cuda_state.attn_prepare, (unsigned int)((total_heads + 255) / 256), 1, 1,
+                            256, 1, 1, 0, nullptr, prepare_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(attn prepare)", result);
+    }
+    // 3) GQA decode attention + sigmoid query gate.
+    int history_len = position + 1;
+    CUdeviceptr d_scores = (CUdeviceptr)scores_handle;
+    CUdeviceptr d_attended = (CUdeviceptr)attended_handle;
+    CUdeviceptr d_status = (CUdeviceptr)status_handle;
+    void *attn_params[] = {&d_query, &d_proj, &d_cache_k, &d_cache_v, &d_scores, &d_attended,
+                           &d_status, &num_heads, &num_kv_heads, &head_dim, &kv_capacity,
+                           &history_len, &scale};
+    result = cuLaunchKernel(bi_cuda_state.attn_decode, (unsigned int)num_heads, 1, 1,
+                            256, 1, 1, 0, nullptr, attn_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(attn decode)", result);
+    }
+    // 4) o_proj consumes the device-resident attended vector (same bi_gemv_f32
+    //    kernel and reduction order as the host dense path).
+    CUdeviceptr d_o = (CUdeviceptr)o_proj;
+    int o_rows = hidden;
+    int o_cols = num_heads * head_dim;
+    void *o_params[] = {&d_o, &d_attended, &d_out, &o_rows, &o_cols};
+    result = cuLaunchKernel(bi_cuda_state.gemv, (unsigned int)hidden, 1, 1,
+                            256, 1, 1, 256 * sizeof(float), nullptr, o_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(attn o_proj)", result);
+    }
+    // 5) One synchronize, then status, output and new KV cache slot back to host.
+    CUresult sync_result = cuCtxSynchronize();
+    if (sync_result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(attn decode)", sync_result);
+    }
+    result = cuMemcpyDtoH(status_out, d_status, (size_t)num_heads * sizeof(int));
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(attn status)", result);
+    }
+    for (int head = 0; head < num_heads; ++head) {
+        if (status_out[head] != 0) {
+            return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NUMERIC, "bi_cuda_attn_decode_step: attention softmax sum is not usable");
+        }
+    }
+    const size_t kv_width = (size_t)kv_rows;
+    result = cuMemcpyDtoH(out, d_out, (size_t)hidden * sizeof(float));
+    if (result == CUDA_SUCCESS) {
+        result = cuMemcpyDtoH(kv_slot_out, d_cache_k + (size_t)position * kv_width * sizeof(float),
+                              kv_width * sizeof(float));
+    }
+    if (result == CUDA_SUCCESS) {
+        result = cuMemcpyDtoH(kv_slot_out + kv_width, d_cache_v + (size_t)position * kv_width * sizeof(float),
+                              kv_width * sizeof(float));
+    }
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(attn out)", result);
+    }
+    return BI_LAUNCH_OK;
+}
+
+// Device-to-device copy (cuMemcpyDtoD) into an existing device buffer. Used to
+// carry the resident KV cache into a larger allocation when the cache grows;
+// the copy is ordered on the legacy default stream and does not synchronize.
+extern "C" int bi_cuda_device_copy(
+    unsigned long long dst_handle, unsigned long long src_handle, size_t bytes,
+    char *errbuf, size_t errlen) {
+    if (dst_handle == 0 || src_handle == 0 || bytes == 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_device_copy: invalid arguments");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    CUresult result = cuMemcpyDtoD((CUdeviceptr)dst_handle, (CUdeviceptr)src_handle, bytes);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoD(device copy)", result);
     }
     return BI_LAUNCH_OK;
 }
