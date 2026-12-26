@@ -1,0 +1,984 @@
+//! Minimal MCP clients: stdio (newline-delimited JSON-RPC 2.0) and plain-HTTP
+//! Streamable HTTP POST (JSON or SSE response). initialize, paginated
+//! tools/list, tools/call, timeout/restart and multi-stdio-server registry.
+//! TLS HTTP, cancellation and image caching remain separate follow-ups.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+pub const PROTOCOL: &str = "2025-06-18";
+
+#[derive(Debug)]
+pub enum McpError {
+    Spawn(String),
+    Io(String),
+    Protocol(String),
+    Timeout(String),
+}
+
+impl std::fmt::Display for McpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(message)
+            | Self::Io(message)
+            | Self::Protocol(message)
+            | Self::Timeout(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for McpError {}
+
+/// One stdio MCP server process with a synchronous request/response loop.
+pub struct McpStdioClient {
+    child: Child,
+    stdin: ChildStdin,
+    responses: Receiver<String>,
+    next_id: u64,
+    timeout: Duration,
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    pub protocol: String,
+    pub server_info: Value,
+}
+
+impl std::fmt::Debug for McpStdioClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpStdioClient")
+            .field("pid", &self.child.id())
+            .field("protocol", &self.protocol)
+            .finish()
+    }
+}
+
+impl McpStdioClient {
+    pub fn spawn(
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<Self, McpError> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| McpError::Spawn(format!("could not start {program}: {error}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| McpError::Spawn("MCP child has no stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| McpError::Spawn("MCP child has no stdout".to_string()))?;
+        let (sender, responses) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if sender.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            responses,
+            next_id: 1,
+            timeout: Duration::from_secs(30),
+            program: program.to_string(),
+            args: args.to_vec(),
+            env: env.to_vec(),
+            protocol: PROTOCOL.to_string(),
+            server_info: Value::Null,
+        })
+    }
+
+    /// Kill and respawn the child with the same command line. Session state is
+    /// re-established by a following `initialize`.
+    pub fn restart(&mut self) -> Result<(), McpError> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().map_err(|error| {
+            McpError::Spawn(format!("could not restart {}: {error}", self.program))
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| McpError::Spawn("MCP child has no stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| McpError::Spawn("MCP child has no stdout".to_string()))?;
+        let (sender, responses) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if sender.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        self.child = child;
+        self.stdin = stdin;
+        self.responses = responses;
+        self.protocol = PROTOCOL.to_string();
+        self.server_info = Value::Null;
+        Ok(())
+    }
+
+    /// Override the request timeout (default 30s).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn write_json(&mut self, value: &Value) -> Result<(), McpError> {
+        let line = serde_json::to_string(value)
+            .map_err(|error| McpError::Protocol(format!("serialize JSON-RPC: {error}")))?;
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|error| McpError::Io(format!("write MCP request: {error}")))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, McpError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write_json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        loop {
+            let line = match self.responses.recv_timeout(self.timeout) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(McpError::Timeout(format!(
+                        "MCP {method} timed out after {:?}",
+                        self.timeout
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(McpError::Io(format!(
+                        "MCP server closed stdout while waiting for {method}"
+                    )));
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let message: Value = serde_json::from_str(trimmed)
+                .map_err(|error| McpError::Protocol(format!("invalid JSON-RPC line: {error}")))?;
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
+                // Notifications and unrelated responses are ignored.
+                continue;
+            }
+            if let Some(error) = message.get("error") {
+                return Err(McpError::Protocol(format!("MCP {method} error: {error}")));
+            }
+            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> Result<(), McpError> {
+        self.write_json(&json!({"jsonrpc":"2.0","method":method,"params":params}))
+    }
+
+    /// Perform the initialize handshake and the initialized notification.
+    pub fn initialize(&mut self) -> Result<Value, McpError> {
+        let result = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name": "bitinf", "version": "1"}
+            }),
+        )?;
+        self.protocol = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or(PROTOCOL)
+            .to_string();
+        self.server_info = result.get("serverInfo").cloned().unwrap_or(Value::Null);
+        self.notify("notifications/initialized", json!({}))?;
+        Ok(result)
+    }
+
+    /// List all tools, following `nextCursor` up to 100 pages.
+    pub fn list_tools(&mut self) -> Result<Vec<Value>, McpError> {
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..100 {
+            let params = match &cursor {
+                Some(cursor) => json!({"cursor": cursor}),
+                None => json!({}),
+            };
+            let page = self.request("tools/list", params)?;
+            if let Some(items) = page.get("tools").and_then(Value::as_array) {
+                tools.extend(
+                    items
+                        .iter()
+                        .filter(|tool| tool.get("name").and_then(Value::as_str).is_some())
+                        .cloned(),
+                );
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(tools)
+    }
+
+    /// Call one remote tool and return the raw `tools/call` result object.
+    pub fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: &serde_json::Map<String, Value>,
+    ) -> Result<Value, McpError> {
+        let params = json!({"name": name, "arguments": Value::Object(arguments.clone())});
+        match self.request("tools/call", params.clone()) {
+            Ok(result) => Ok(result),
+            Err(McpError::Timeout(_)) | Err(McpError::Io(_)) => {
+                self.restart()?;
+                self.initialize()?;
+                self.request("tools/call", params)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Stop the child process. Dropping the client also kills it.
+    pub fn close(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for McpStdioClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Parse `name=program arg1 arg2` into a server name and command line.
+/// Split a command line into arguments. Single/double quotes group spaces and
+/// backslash escapes the next character; no shell expansion is performed.
+fn split_command_line(command: &str) -> Result<Vec<String>, McpError> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in command.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            started = true;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_whitespace() {
+            if started {
+                args.push(std::mem::take(&mut current));
+                started = false;
+            }
+        } else {
+            current.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() {
+        return Err(McpError::Protocol(
+            "unterminated quote in MCP stdio command".to_string(),
+        ));
+    }
+    if escaped {
+        return Err(McpError::Protocol(
+            "trailing backslash in MCP stdio command".to_string(),
+        ));
+    }
+    if started {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+pub fn parse_stdio_spec(spec: &str) -> Result<(String, String, Vec<String>), McpError> {
+    let spec = spec.trim();
+    let (name, command) = spec.split_once('=').ok_or_else(|| {
+        McpError::Protocol("BITINF_MCP_STDIO must be NAME=PROGRAM [ARGS...]".to_string())
+    })?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(McpError::Protocol("MCP server name is empty".to_string()));
+    }
+    let mut parts = split_command_line(command)?;
+    if parts.is_empty() {
+        return Err(McpError::Protocol("MCP stdio program is empty".to_string()));
+    }
+    let program = parts.remove(0);
+    Ok((name.to_string(), program, parts))
+}
+
+/// Split one or more `NAME=PROGRAM [ARGS...]` specs separated by newlines
+/// (or `;;`) from an environment/config value.
+pub fn parse_env_specs(value: &str) -> Vec<String> {
+    value
+        .split(['\n', '\r'])
+        .flat_map(|line| line.split(";;"))
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Build one registry from all specs, dispatching each `<server>__<tool>` call
+/// to its own stdio client.
+pub fn registry_from_specs(specs: &[String]) -> Result<crate::tools::ToolRegistry, McpError> {
+    let mut registry = crate::tools::ToolRegistry::new();
+    let mut clients: HashMap<String, std::sync::Arc<std::sync::Mutex<McpStdioClient>>> =
+        HashMap::new();
+    for spec in specs {
+        let (name, program, args) = parse_stdio_spec(spec)?;
+        if clients.contains_key(&name) {
+            return Err(McpError::Protocol(format!(
+                "duplicate MCP server name {name:?}"
+            )));
+        }
+        let mut client = McpStdioClient::spawn(&program, &args, &[])?;
+        if let Some(millis) = std::env::var("BITINF_MCP_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|millis| *millis > 0)
+        {
+            client = client.with_timeout(Duration::from_millis(millis));
+        }
+        client.initialize()?;
+        let tools = client.list_tools()?;
+        let client = std::sync::Arc::new(std::sync::Mutex::new(client));
+        for tool in tools {
+            let remote_name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let definition = crate::tools::ToolDefinition::from_mcp(remote_name, &tool)
+                .map_err(|error| McpError::Protocol(error.to_string()))?;
+            registry
+                .register_server_tool(&name, definition)
+                .map_err(|error| McpError::Protocol(error.to_string()))?;
+        }
+        clients.insert(name, client);
+    }
+    let clients = std::sync::Arc::new(clients);
+    registry.set_handler(Box::new(move |server, tool, arguments| {
+        let client = clients
+            .get(server)
+            .ok_or_else(|| format!("unknown MCP server {server:?}"))?;
+        let mut guard = client
+            .lock()
+            .map_err(|_| "MCP client lock poisoned".to_string())?;
+        guard
+            .call_tool(tool, arguments)
+            .map_err(|error| error.to_string())
+    }));
+    Ok(registry)
+}
+
+/// Build and initialize stdio MCP registries from `BITINF_MCP_STDIO`.
+/// Returns `None` when the variable is absent; initialization failures are
+/// reported and leave the server running without MCP tools.
+pub fn registry_from_env() -> Option<std::sync::Arc<crate::tools::ToolRegistry>> {
+    let spec = std::env::var("BITINF_MCP_STDIO").ok()?;
+    let specs = parse_env_specs(&spec);
+    if specs.is_empty() {
+        return None;
+    }
+    match registry_from_specs(&specs) {
+        Ok(registry) => Some(std::sync::Arc::new(registry)),
+        Err(error) => {
+            eprintln!("bitinf: MCP stdio server unavailable: {error}");
+            None
+        }
+    }
+}
+
+/// Create, initialize and list tools for one `NAME=PROGRAM [ARGS...]` spec.
+pub fn registry_from_spec(spec: &str) -> Result<crate::tools::ToolRegistry, McpError> {
+    registry_from_specs(&[spec.to_string()])
+}
+
+/// Minimal Streamable HTTP MCP client (plain http:// endpoints). JSON-RPC POSTs
+/// are sent with a session id after initialize; responses may be JSON or SSE.
+#[derive(Debug, Clone)]
+pub struct McpHttpClient {
+    endpoint: String,
+    session_id: Option<String>,
+    next_id: u64,
+    timeout: Duration,
+}
+
+impl McpHttpClient {
+    pub fn new(endpoint: &str) -> Result<Self, McpError> {
+        if !endpoint.starts_with("http://") {
+            return Err(McpError::Protocol(
+                "MCP HTTP endpoint must use http:// (TLS transport is not implemented)".to_string(),
+            ));
+        }
+        Ok(Self {
+            endpoint: endpoint.to_string(),
+            session_id: None,
+            next_id: 1,
+            timeout: Duration::from_secs(30),
+        })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn parse_endpoint(&self) -> Result<(String, String), McpError> {
+        let rest = self
+            .endpoint
+            .strip_prefix("http://")
+            .ok_or_else(|| McpError::Protocol("invalid http endpoint".to_string()))?;
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, format!("/{path}")),
+            None => (rest, "/".to_string()),
+        };
+        if authority.is_empty() {
+            return Err(McpError::Protocol("empty MCP HTTP host".to_string()));
+        }
+        Ok((authority.to_string(), path))
+    }
+
+    fn post(&mut self, body: &Value, expect_response: bool) -> Result<Option<Value>, McpError> {
+        let (authority, path) = self.parse_endpoint()?;
+        let host = authority.split(':').next().unwrap_or(&authority);
+        let port = authority
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .unwrap_or(80);
+        let address = (host, port)
+            .to_socket_addrs()
+            .map_err(|error| McpError::Io(format!("resolve MCP HTTP host {authority}: {error}")))?
+            .next()
+            .ok_or_else(|| McpError::Io(format!("MCP HTTP host {authority} has no address")))?;
+        let mut stream = TcpStream::connect_timeout(&address, self.timeout)
+            .map_err(|error| McpError::Io(format!("connect MCP HTTP {authority}: {error}")))?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        let body_text = serde_json::to_string(body)
+            .map_err(|error| McpError::Protocol(format!("serialize MCP HTTP body: {error}")))?;
+        let mut request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body_text.len()
+        );
+        if let Some(session) = &self.session_id {
+            request.push_str(&format!("Mcp-Session-Id: {session}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .and_then(|_| stream.write_all(body_text.as_bytes()))
+            .and_then(|_| stream.flush())
+            .map_err(|error| McpError::Io(format!("write MCP HTTP request: {error}")))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|error| McpError::Io(format!("read MCP HTTP response: {error}")))?;
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body_text) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| McpError::Protocol("malformed MCP HTTP response".to_string()))?;
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let mut content_type = String::new();
+        for line in lines {
+            if let Some((key, value)) = line.split_once(':') {
+                let key = key.trim().to_ascii_lowercase();
+                if key == "mcp-session-id" {
+                    self.session_id = Some(value.trim().to_string());
+                } else if key == "content-type" {
+                    content_type = value.trim().to_ascii_lowercase();
+                }
+            }
+        }
+        if status == 202 || (status == 204 && !expect_response) {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(McpError::Protocol(format!(
+                "MCP HTTP status {status}: {}",
+                body_text.trim()
+            )));
+        }
+        if content_type.contains("text/event-stream") {
+            for line in body_text.lines() {
+                let Some(data) = line.trim().strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(data) {
+                    if value.get("id").is_some() {
+                        return Ok(Some(value));
+                    }
+                }
+            }
+            return Err(McpError::Protocol(
+                "MCP SSE response had no JSON-RPC message".to_string(),
+            ));
+        }
+        let value: Value = serde_json::from_str(body_text.trim()).map_err(|error| {
+            McpError::Protocol(format!("invalid MCP HTTP JSON response: {error}"))
+        })?;
+        if value.get("id").is_some()
+            || value.get("result").is_some()
+            || value.get("error").is_some()
+        {
+            Ok(Some(value))
+        } else if !expect_response {
+            Ok(None)
+        } else {
+            Err(McpError::Protocol(
+                "MCP HTTP response missing id/result/error".to_string(),
+            ))
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> Result<(), McpError> {
+        self.post(
+            &json!({"jsonrpc":"2.0","method":method,"params":params}),
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, McpError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let response = self
+            .post(
+                &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+                true,
+            )?
+            .ok_or_else(|| McpError::Protocol(format!("MCP {method} returned no response")))?;
+        if let Some(error) = response.get("error") {
+            return Err(McpError::Protocol(format!("MCP {method} error: {error}")));
+        }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn initialize(&mut self) -> Result<Value, McpError> {
+        let result = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name": "bitinf", "version": "1"}
+            }),
+        )?;
+        self.notify("notifications/initialized", json!({}))?;
+        Ok(result)
+    }
+
+    pub fn list_tools(&mut self) -> Result<Vec<Value>, McpError> {
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..100 {
+            let params = cursor
+                .as_ref()
+                .map(|c| json!({"cursor": c}))
+                .unwrap_or_else(|| json!({}));
+            let page = self.request("tools/list", params)?;
+            if let Some(items) = page.get("tools").and_then(Value::as_array) {
+                tools.extend(items.iter().cloned());
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(tools)
+    }
+
+    pub fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: &serde_json::Map<String, Value>,
+    ) -> Result<Value, McpError> {
+        self.request(
+            "tools/call",
+            json!({"name": name, "arguments": Value::Object(arguments.clone())}),
+        )
+    }
+}
+
+/// Build a registry for one Streamable HTTP MCP endpoint.
+pub fn registry_from_http(
+    server: &str,
+    endpoint: &str,
+) -> Result<crate::tools::ToolRegistry, McpError> {
+    let mut client = McpHttpClient::new(endpoint)?;
+    client.initialize()?;
+    let tools = client.list_tools()?;
+    let client = std::sync::Arc::new(std::sync::Mutex::new(client));
+    let mut registry = crate::tools::ToolRegistry::new();
+    for tool in tools {
+        let remote_name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let definition = crate::tools::ToolDefinition::from_mcp(remote_name, &tool)
+            .map_err(|error| McpError::Protocol(error.to_string()))?;
+        registry
+            .register_server_tool(server, definition)
+            .map_err(|error| McpError::Protocol(error.to_string()))?;
+    }
+    let server_owned = server.to_string();
+    registry.set_handler(Box::new(move |server_name, tool, arguments| {
+        if server_name != server_owned {
+            return Err(format!("unknown MCP server {server_name:?}"));
+        }
+        let mut guard = client
+            .lock()
+            .map_err(|_| "MCP HTTP client lock poisoned".to_string())?;
+        guard
+            .call_tool(tool, arguments)
+            .map_err(|error| error.to_string())
+    }));
+    Ok(registry)
+}
+
+/// Build an HTTP MCP registry from `BITINF_MCP_HTTP` (`NAME=URL`; one entry).
+pub fn registry_from_http_env() -> Option<std::sync::Arc<crate::tools::ToolRegistry>> {
+    let value = std::env::var("BITINF_MCP_HTTP").ok()?;
+    let specs = parse_env_specs(&value);
+    if specs.is_empty() {
+        return None;
+    }
+    if specs.len() > 1 {
+        eprintln!(
+            "bitinf: BITINF_MCP_HTTP supports one HTTP server for now; using the first entry"
+        );
+    }
+    let Some((name, endpoint)) = specs[0].split_once('=') else {
+        eprintln!("bitinf: invalid BITINF_MCP_HTTP entry {:?}", specs[0]);
+        return None;
+    };
+    match registry_from_http(name.trim(), endpoint.trim()) {
+        Ok(registry) => Some(std::sync::Arc::new(registry)),
+        Err(error) => {
+            eprintln!("bitinf: MCP HTTP server {name} unavailable: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn python_program() -> Option<&'static str> {
+        for candidate in ["python3", "python"] {
+            if std::process::Command::new(candidate)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn restarts_a_dead_child() {
+        let script = r#"
+import json, sys
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        out({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"fake"}}})
+    elif msg.get("method") == "tools/list":
+        out({"jsonrpc":"2.0","id":msg["id"],"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}})
+"#;
+        let mut client =
+            McpStdioClient::spawn("python3", &["-c".to_string(), script.to_string()], &[])
+                .expect("spawn fake server");
+        client.initialize().expect("first initialize");
+        let _ = client.child.kill();
+        let _ = client.child.wait();
+        client.restart().expect("restart after child death");
+        client.initialize().expect("initialize after restart");
+        assert_eq!(client.list_tools().expect("list after restart").len(), 1);
+    }
+
+    #[test]
+    fn request_times_out_when_server_is_silent() {
+        let Some(python) = python_program() else {
+            return;
+        };
+        let mut client = McpStdioClient::spawn(
+            python,
+            &["-c".to_string(), "import time; time.sleep(5)".to_string()],
+            &[],
+        )
+        .expect("spawn silent server")
+        .with_timeout(Duration::from_millis(50));
+        let error = client
+            .initialize()
+            .expect_err("silent server must time out");
+        assert!(matches!(error, McpError::Timeout(_)), "{error:?}");
+    }
+
+    #[test]
+    fn parses_quoted_command_arguments() {
+        let (name, program, args) =
+            parse_stdio_spec("fake=python3 \"/tmp/server with space.py\" --label 'two words'")
+                .unwrap();
+        assert_eq!(name, "fake");
+        assert_eq!(program, "python3");
+        assert_eq!(
+            args,
+            vec!["/tmp/server with space.py", "--label", "two words"]
+        );
+        assert!(parse_stdio_spec("fake=python3 \"unterminated").is_err());
+    }
+
+    #[test]
+    fn parses_multiple_server_specs() {
+        let specs = parse_env_specs("a=cmd1 arg\nb=cmd2;;c=cmd3 --x\n\n");
+        assert_eq!(specs, vec!["a=cmd1 arg", "b=cmd2", "c=cmd3 --x"]);
+        assert!(parse_env_specs("  ").is_empty());
+    }
+
+    #[test]
+    fn http_client_initializes_lists_and_calls() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake MCP HTTP");
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let (head_end, content_length) = loop {
+                    let read = std::io::Read::read(&mut stream, &mut buffer).unwrap();
+                    raw.extend_from_slice(&buffer[..read]);
+                    if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("Content-Length: "))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (pos + 4, length);
+                    }
+                };
+                while raw.len() < head_end + content_length {
+                    let read = std::io::Read::read(&mut stream, &mut buffer).unwrap();
+                    raw.extend_from_slice(&buffer[..read]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&raw[head_end..head_end + content_length]).unwrap();
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "notifications/initialized" {
+                    let response =
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(response).unwrap();
+                    continue;
+                }
+                let result = match method {
+                    "initialize" => {
+                        json!({"protocolVersion":"2025-06-18","serverInfo":{"name":"http-fake"}})
+                    }
+                    "tools/list" => {
+                        json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]})
+                    }
+                    "tools/call" => json!({"content":[{"type":"text","text":"hi"}]}),
+                    _ => json!({}),
+                };
+                let response_body = json!({"jsonrpc":"2.0","id":body.get("id").cloned().unwrap_or(Value::Null),"result":result}).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response_body.len(), response_body);
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let mut client = McpHttpClient::new(&format!("http://{address}/mcp")).unwrap();
+        let init = client.initialize().expect("http initialize");
+        assert_eq!(
+            init.get("protocolVersion").and_then(Value::as_str),
+            Some("2025-06-18")
+        );
+        assert_eq!(client.list_tools().expect("http list").len(), 1);
+        let mut args = serde_json::Map::new();
+        args.insert("x".to_string(), json!("hi"));
+        assert!(client.call_tool("echo", &args).is_ok());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parses_stdio_configuration_spec() {
+        let (name, program, args) = parse_stdio_spec("fake=python3 -u server.py --flag").unwrap();
+        assert_eq!(name, "fake");
+        assert_eq!(program, "python3");
+        assert_eq!(args, vec!["-u", "server.py", "--flag"]);
+        assert!(parse_stdio_spec("missing-equals").is_err());
+        assert!(parse_stdio_spec("=command").is_err());
+    }
+
+    #[test]
+    fn stdio_initialize_list_and_call() {
+        let script = r#"
+import json, sys
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        out({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"fake"}}})
+    elif method == "tools/list":
+        out({"jsonrpc":"2.0","id":msg["id"],"result":{"tools":[{"name":"echo","description":"e","inputSchema":{"type":"object"}}]}})
+    elif method == "tools/call":
+        out({"jsonrpc":"2.0","id":msg["id"],"result":{"content":[{"type":"text","text":msg["params"]["arguments"].get("x","")}],"isError":False}})
+"#;
+        let mut client =
+            McpStdioClient::spawn("python3", &["-c".to_string(), script.to_string()], &[])
+                .expect("spawn fake MCP server");
+        let init = client.initialize().expect("initialize");
+        assert_eq!(
+            init.get("protocolVersion").and_then(Value::as_str),
+            Some("2025-06-18")
+        );
+        let tools = client.list_tools().expect("list tools");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].get("name").and_then(Value::as_str), Some("echo"));
+        let mut args = serde_json::Map::new();
+        args.insert("x".to_string(), json!("hi"));
+        let result = client.call_tool("echo", &args).expect("call tool");
+        assert_eq!(
+            result.pointer("/content/0/text").and_then(Value::as_str),
+            Some("hi")
+        );
+        let client = std::sync::Arc::new(std::sync::Mutex::new(client));
+        let registry = registry_from_stdio("fake", client).expect("build MCP registry");
+        assert_eq!(registry.definitions().len(), 1);
+        assert!(registry.route("fake__echo").is_some());
+    }
+}
+
+/// Build a [`ToolRegistry`] from one initialized stdio MCP client. Tools are
+/// registered as `<server>__<tool>` and calls are serialized through the
+/// client's mutex.
+pub fn registry_from_stdio(
+    server: &str,
+    client: std::sync::Arc<std::sync::Mutex<McpStdioClient>>,
+) -> Result<crate::tools::ToolRegistry, McpError> {
+    let _ = client
+        .lock()
+        .map_err(|_| McpError::Io("MCP client lock poisoned".to_string()))?
+        .initialize()?;
+    let tools = client
+        .lock()
+        .map_err(|_| McpError::Io("MCP client lock poisoned".to_string()))?
+        .list_tools()?;
+    let mut registry = crate::tools::ToolRegistry::new();
+    for tool in tools {
+        let remote_name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let definition = crate::tools::ToolDefinition::from_mcp(remote_name, &tool)
+            .map_err(|error| McpError::Protocol(error.to_string()))?;
+        registry
+            .register_server_tool(server, definition)
+            .map_err(|error| McpError::Protocol(error.to_string()))?;
+    }
+    let server_owned = server.to_string();
+    registry.set_handler(Box::new(move |server_name, tool, arguments| {
+        if server_name != server_owned {
+            return Err(format!("unknown MCP server {server_name:?}"));
+        }
+        let mut guard = client
+            .lock()
+            .map_err(|_| "MCP client lock poisoned".to_string())?;
+        guard
+            .call_tool(tool, arguments)
+            .map_err(|error| error.to_string())
+    }));
+    Ok(registry)
+}
