@@ -1,0 +1,17 @@
+[package]
+name = "bitinf-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitinf-core = { path = "../bitinf-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+regex.workspace = true
+tempfile.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+ed25519-dalek.workspace = true
