@@ -787,6 +787,27 @@ impl ModelInferenceEngine {
         }
     }
 
+    /// Run the prompt tokens through one prefill pass and return the final
+    /// token's logits. Default is the sequential per-token path; when
+    /// `BITINF_PREFILL_BATCH=1` and the backend is Qwen4, it uses
+    /// `Qwen4Engine::prefill`.
+    pub fn prefill_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>, ModelInferenceError> {
+        if prefill_batch_enabled() {
+            if let ForwardBackend::Qwen4(engine) = &mut self.backend {
+                let tokens: Vec<usize> = prompt_ids.iter().map(|&id| id as usize).collect();
+                let position = engine.position();
+                return engine
+                    .prefill(&tokens, position)
+                    .map_err(ModelInferenceError::Qwen4);
+            }
+        }
+        let mut logits = Vec::new();
+        for &token_id in prompt_ids {
+            logits = self.forward_logits(token_id)?;
+        }
+        Ok(logits)
+    }
+
     /// Encode rendered prompt text with `tokenizer` and run model-level
     /// generation.
     ///
@@ -875,15 +896,27 @@ impl ModelInferenceEngine {
             });
         }
 
-        let mut logits = Vec::new();
-        let mut prefill_cancelled = false;
-        for &token_id in prompt_ids {
-            if cancelled() {
-                prefill_cancelled = true;
-                break;
-            }
-            logits = self.forward_logits(token_id)?;
+        let batch_prefill = prefill_batch_enabled();
+        if batch_prefill {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                eprintln!("bitinf: BITINF_PREFILL_BATCH=1 (batched prefill enabled)");
+            });
         }
+        let mut prefill_cancelled = false;
+        let mut logits = if batch_prefill && !cancelled() {
+            self.prefill_logits(prompt_ids)?
+        } else {
+            let mut logits = Vec::new();
+            for &token_id in prompt_ids {
+                if cancelled() {
+                    prefill_cancelled = true;
+                    break;
+                }
+                logits = self.forward_logits(token_id)?;
+            }
+            logits
+        };
         if prefill_cancelled {
             return Ok(ModelGenerateOutput {
                 generated_token_ids: Vec::new(),
@@ -969,6 +1002,12 @@ impl ModelInferenceEngine {
             prompt_tokens: prompt_ids.len(),
         })
     }
+}
+
+fn prefill_batch_enabled() -> bool {
+    std::env::var("BITINF_PREFILL_BATCH")
+        .map(|value| !matches!(value.trim(), "0" | "false" | "False" | "off" | "OFF"))
+        .unwrap_or(false)
 }
 
 impl TokenForwardModel for ModelInferenceEngine {
