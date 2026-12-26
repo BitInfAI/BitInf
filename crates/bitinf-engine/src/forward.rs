@@ -3099,6 +3099,46 @@ impl Linear {
         Some((out_a, out_b))
     }
 
+    /// Run one dense linear layer against `inputs.len()` input vectors in a
+    /// single multi-token device GEMV (prefill batching). Returns `None` when
+    /// the GPU path is unavailable so callers fall back to per-token forward.
+    pub(crate) fn gpu_forward_dense_multi(&self, inputs: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+        let tokens = inputs.len();
+        if tokens == 0 || !Self::gpu_dense_enabled() {
+            return None;
+        }
+        let expected_cols = self.in_features();
+        if inputs.iter().any(|input| input.len() != expected_cols) {
+            return None;
+        }
+        let backend = crate::cuda_backend::global_gpu_backend()?;
+        let mut gpu = backend.lock().ok()?;
+        let (handle, rows, cols) = self.gpu_handle_ready(&mut gpu)?;
+        if cols != expected_cols {
+            return None;
+        }
+        let mut flat = Vec::with_capacity(tokens * cols);
+        for input in inputs {
+            flat.extend_from_slice(input);
+        }
+        let out = gpu
+            .gemv_f32_multi_device(handle, &flat, tokens, rows, cols)
+            .ok()?;
+        let bias = self.bias.as_deref();
+        let mut result = Vec::with_capacity(tokens);
+        for chunk in out.chunks_exact(rows) {
+            let mut row = chunk.to_vec();
+            if let Some(bias) = bias {
+                for (slot, &bias) in row.iter_mut().zip(bias) {
+                    *slot += bias;
+                }
+            }
+            result.push(row);
+        }
+        Self::log_gpu_dense_active(rows, cols);
+        Some(result)
+    }
+
     fn gpu_forward_dense(
         &self,
         matrix: &Matrix,
