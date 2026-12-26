@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/bitinf-core",
+  "crates/bitinf-cli",
+  "crates/bitinf-control",
+  "crates/bitinf-serve",
+  "crates/bitinf-tui",
+  "crates/bitinf-host",
+  "crates/bitinf-engine",
+  "crates/bitinf-compat",
+  "crates/bitinf-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MITNC-1.0"
+authors = ["BitInf contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "fs", "io-util", "signal", "time"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+sha2 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+ratatui = "0.29"
+crossterm = "0.28"
+regex = "1"
+minijinja = { version = "2", features = ["json"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+tempfile = "3"
