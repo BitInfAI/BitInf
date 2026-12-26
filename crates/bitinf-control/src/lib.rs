@@ -1,0 +1,20 @@
+//! Control-plane port: config, model discovery, downloads, updates and process control.
+pub mod config;
+pub mod discovery;
+pub mod download;
+pub mod download_queue;
+pub mod downloader;
+pub mod feed;
+pub mod feed_fetch;
+pub mod feed_verify;
+pub mod gguf;
+pub mod inspect;
+pub mod inspect_extra;
+pub mod installer;
+mod legacy_compat;
+pub mod model_scan;
+pub mod models;
+pub mod probe;
+pub mod process;
+pub mod status;
+pub mod tokenizer;
