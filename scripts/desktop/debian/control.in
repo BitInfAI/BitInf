@@ -1,0 +1,13 @@
+Package: bitinf-desktop
+Version: @VERSION@
+Section: devel
+Priority: optional
+Architecture: @ARCH@
+Maintainer: BitInf contributors <noreply@example.invalid>
+Installed-Size: @INSTALLED_SIZE@
+Depends: libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjavascriptcoregtk-4.1-0, xdg-utils
+Suggests: bitinf
+Description: Native WebView desktop shell for the BitInf Web UI
+ BitInf Desktop opens the embedded Reference Web UI in a native WebView window
+ backed by a local BitInf HTTP server. It can also spawn `bitinf serve` for a
+ local model via --model/--tokenizer when a `bitinf` executable is available.
