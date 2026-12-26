@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-label="BitInf engine, HTTP API and verification">
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="18" stdDeviation="26" flood-color="#000000" flood-opacity=".10"/>
+    </filter>
+    <style>
+      .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+      .sans{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+    </style>
+  </defs>
+  <rect width="1200" height="630" fill="#FFFFFF"/>
+  <rect x="0" y="0" width="1200" height="2" fill="#E5E5E5"/>
+  <g filter="url(#shadow)">
+    <rect x="58" y="72" width="706" height="486" rx="18" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="2"/>
+    <rect x="59" y="73" width="704" height="47" rx="17" fill="#F7F7F8"/>
+    <rect x="59" y="103" width="704" height="18" fill="#F7F7F8"/>
+    <circle cx="88" cy="97" r="6" fill="#FF5F57"/><circle cx="110" cy="97" r="6" fill="#FEBC2E"/><circle cx="132" cy="97" r="6" fill="#28C840"/>
+    <text x="174" y="102" class="mono" font-size="14" fill="#8E8E8E">bitinf — engine / serve / tui / host</text>
+  </g>
+  <g class="mono" font-size="16">
+    <text x="88" y="168" fill="#0D0D0D">$ bitinf serve --model qwen3-0.6b.gguf --port 8080</text>
+    <text x="88" y="204" fill="#2F2F2F">bitinf: loaded <tspan fill="#0D8A6C">qwen3</tspan> · 28 layers · Q8_0 · 0.6B</text>
+    <text x="88" y="240" fill="#2F2F2F">bitinf: serving on <tspan fill="#0D8A6C">http://127.0.0.1:8080</tspan></text>
+    <line x1="88" y1="270" x2="732" y2="270" stroke="#E5E5E5"/>
+    <text x="88" y="310" fill="#5D5D5D">POST /v1/chat/completions</text>
+    <text x="512" y="310" fill="#0D8A6C">200</text>
+    <text x="566" y="310" fill="#8E8E8E">7 tokens</text>
+    <text x="88" y="346" fill="#0D0D0D">"2+2 equals 4."</text>
+    <text x="88" y="392" fill="#5D5D5D">Anthropic /messages · Responses /responses · Legacy /completion</text>
+    <text x="88" y="428" fill="#5D5D5D">SSE delta → "2" " +" "2" " equals" " " "4" "." → [DONE]</text>
+    <text x="88" y="486" fill="#0D8A6C">$ cargo test -p bitinf-engine --release live_qwen3 -- --ignored</text>
+    <text x="88" y="522" fill="#5D5D5D">greedy parity with llama-completion: <tspan fill="#0D8A6C">exact</tspan></text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="796" y="102" width="346" height="426" rx="18" fill="#F7F7F8" stroke="#E5E5E5" stroke-width="2"/>
+    <text x="826" y="146" class="mono" font-size="13" fill="#8E8E8E">VERIFICATION</text>
+    <text x="826" y="212" class="sans" font-size="44" font-weight="700" fill="#0D0D0D">1,566</text>
+    <text x="826" y="240" class="sans" font-size="15" fill="#5D5D5D">workspace tests passing</text>
+    <line x1="826" y1="270" x2="1112" y2="270" stroke="#E5E5E5"/>
+    <text x="826" y="322" class="sans" font-size="40" font-weight="700" fill="#0D8A6C">69/69</text>
+    <text x="826" y="350" class="sans" font-size="15" fill="#5D5D5D">differential parity cases</text>
+    <line x1="826" y1="380" x2="1112" y2="380" stroke="#E5E5E5"/>
+    <text x="826" y="430" class="sans" font-size="32" font-weight="700" fill="#0D0D0D">3 models</text>
+    <text x="826" y="458" class="sans" font-size="15" fill="#5D5D5D">Qwen2.5 · Qwen3 · SmolLM2</text>
+  </g>
+  <g class="sans">
+    <line x1="58" y1="588" x2="1142" y2="588" stroke="#E5E5E5"/>
+    <text x="58" y="614" font-size="15" fill="#5D5D5D">One Rust workspace. Engine, API, CLI, TUI, Host, Desktop, parity harness.</text>
+    <text x="1142" y="614" text-anchor="end" font-size="14" class="mono" fill="#8E8E8E">github.com/BitInfAI/BitInf</text>
+  </g>
+</svg>
