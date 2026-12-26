@@ -3025,7 +3025,16 @@ impl Linear {
         }
     }
 
-    fn gpu_handle_ready(
+    /// Optional per-output bias of a dense linear layer, as applied on the
+    /// host by [`Self::forward`].
+    pub(crate) fn bias_values(&self) -> Option<&[f32]> {
+        self.bias.as_deref()
+    }
+
+    /// Ensure the dense weight matrix lives on the device and return its
+    /// handle plus `[rows, cols]`. `None` when GPU dense execution is disabled
+    /// or the matrix is below the dense threshold.
+    pub(crate) fn gpu_handle_ready(
         &self,
         gpu: &mut crate::cuda_backend::CudaBackend,
     ) -> Option<(u64, usize, usize)> {

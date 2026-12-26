@@ -2613,31 +2613,123 @@ fn log_gdn_gpu_fallback(reason: &str) {
     }
 }
 
+fn log_gdn_device_chain_active() {
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    if LOGGED.set(()).is_ok() {
+        eprintln!(
+            "bitinf: GDN device chain active (qkv+z stays on device, fused conv+norm+recurrence, out_proj reads device input)"
+        );
+    }
+}
+
 static GDN_GPU_STATES: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
 
 fn gdn_gpu_states() -> &'static Mutex<HashMap<usize, u64>> {
     GDN_GPU_STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Device buffers for the fused single-token GDN decode chain:
+/// qkv+z projection output (`proj_handle`, qkv rows then z rows) -> conv/SiLU +
+/// L2norm (`mixed_handle`) -> recurrence + gated RMSNorm (`normalized_handle`)
+/// -> out_proj reads `normalized_handle` directly. The conv history and the
+/// small conv/norm weights also stay on device.
+struct GdnDeviceChain {
+    proj_handle: u64,
+    mixed_handle: u64,
+    normalized_handle: u64,
+    history_handle: u64,
+    conv_weight_handle: u64,
+    norm_weight_handle: u64,
+    /// True while `history_handle` reflects the current token history. False
+    /// after a CPU/batch/fallback path advanced `GdnMixer::conv_history`; the
+    /// next chain call uploads the CPU copy before launching.
+    history_on_device: bool,
+}
+
+static GDN_DEVICE_CHAINS: OnceLock<Mutex<HashMap<usize, GdnDeviceChain>>> = OnceLock::new();
+
+fn gdn_device_chains() -> &'static Mutex<HashMap<usize, GdnDeviceChain>> {
+    GDN_DEVICE_CHAINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn free_gdn_device_chain(gpu: &mut crate::cuda_backend::CudaBackend, chain: GdnDeviceChain) {
+    for handle in [
+        chain.proj_handle,
+        chain.mixed_handle,
+        chain.normalized_handle,
+        chain.history_handle,
+        chain.conv_weight_handle,
+        chain.norm_weight_handle,
+    ] {
+        let _ = gpu.free_raw(handle);
+    }
+}
+
 fn release_gdn_gpu_state(key: usize) {
     let Some(backend) = crate::cuda_backend::global_gpu_backend() else {
         return;
     };
-    let Ok(gpu) = backend.lock() else {
+    let Ok(mut gpu) = backend.lock() else {
         return;
     };
     let handle = gdn_gpu_states()
         .lock()
         .ok()
         .and_then(|mut states| states.remove(&key));
+    let chain = gdn_device_chains()
+        .lock()
+        .ok()
+        .and_then(|mut chains| chains.remove(&key));
     if let Some(handle) = handle {
         let _ = gpu.free_raw(handle);
+    }
+    if let Some(chain) = chain {
+        free_gdn_device_chain(&mut gpu, chain);
     }
 }
 
 impl Drop for GdnMixer {
     fn drop(&mut self) {
         release_gdn_gpu_state(self.state.as_ptr() as usize);
+    }
+}
+
+/// Return device-owned GDN state to host after a failed/aborted fused chain so
+/// the reference path can continue from the current token boundary. The state
+/// handle is dropped (the next GPU call re-uploads the downloaded state) and
+/// the device conv history is marked stale after being copied back.
+fn gdn_chain_fallback_resync(
+    gpu: &mut crate::cuda_backend::CudaBackend,
+    state_handle: u64,
+    state: &mut [f32],
+    history: &mut [f32],
+    key: usize,
+) {
+    let _ = gpu.gdn_state_download(state_handle, state);
+    if let Ok(mut states) = gdn_gpu_states().lock() {
+        states.remove(&key);
+    }
+    let _ = gpu.free_raw(state_handle);
+    let history_handle = gdn_device_chains()
+        .lock()
+        .ok()
+        .and_then(|chains| chains.get(&key).map(|chain| chain.history_handle));
+    if let Some(history_handle) = history_handle {
+        if !history.is_empty() {
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    history.as_mut_ptr().cast::<u8>(),
+                    history.len() * std::mem::size_of::<f32>(),
+                )
+            };
+            if gpu.device_download(history_handle, bytes).is_ok() {
+                if let Ok(mut chains) = gdn_device_chains().lock() {
+                    if let Some(chain) = chains.get_mut(&key) {
+                        chain.history_on_device = false;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3040,6 +3132,342 @@ impl GdnMixer {
         &self.conv_history
     }
 
+    /// `gates[h] = ssm_a[h] * softplus(alpha[h] + dt_bias[h])`,
+    /// `betas[h] = sigmoid(beta_raw[h])` for every value head.
+    fn gdn_gates(&self, alpha: &[f32], beta_raw: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let heads = self.config.value_heads;
+        let mut gates = vec![0.0f32; heads];
+        let mut betas = vec![0.0f32; heads];
+        for head in 0..heads {
+            let value = alpha[head] + self.dt_bias[head];
+            let softplus = if value > 20.0 {
+                value
+            } else {
+                value.exp().ln_1p()
+            };
+            gates[head] = self.ssm_a[head] * softplus;
+            betas[head] = sigmoid(beta_raw[head]);
+        }
+        (gates, betas)
+    }
+
+    /// If the fused device chain currently owns the conv history, copy it back
+    /// so CPU/reference and batch paths observe the same history.
+    fn gdn_history_to_cpu(&mut self, gpu: &mut crate::cuda_backend::CudaBackend) {
+        let key = self.state.as_ptr() as usize;
+        let Some((history_handle, on_device)) =
+            gdn_device_chains().lock().ok().and_then(|chains| {
+                chains
+                    .get(&key)
+                    .map(|chain| (chain.history_handle, chain.history_on_device))
+            })
+        else {
+            return;
+        };
+        if !on_device || self.conv_history.is_empty() {
+            return;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.conv_history.as_mut_ptr().cast::<u8>(),
+                self.conv_history.len() * std::mem::size_of::<f32>(),
+            )
+        };
+        if gpu.device_download(history_handle, bytes).is_ok() {
+            if let Ok(mut chains) = gdn_device_chains().lock() {
+                if let Some(chain) = chains.get_mut(&key) {
+                    chain.history_on_device = false;
+                }
+            }
+        }
+    }
+
+    /// Lazily allocate the per-layer device chain buffers (zeroed qkv+z
+    /// projection output, mixed, normalized; conv history, conv weights, norm
+    /// weights) and, when the CPU copy is authoritative, upload its history.
+    fn gdn_ensure_device_chain(
+        &mut self,
+        gpu: &mut crate::cuda_backend::CudaBackend,
+    ) -> Option<()> {
+        let key = self.state.as_ptr() as usize;
+        let existing = gdn_device_chains()
+            .lock()
+            .ok()?
+            .get(&key)
+            .map(|chain| chain.history_on_device);
+        match existing {
+            Some(true) => return Some(()),
+            Some(false) => {
+                let history_handle = gdn_device_chains().lock().ok()?.get(&key)?.history_handle;
+                let byte_len = self
+                    .conv_history
+                    .len()
+                    .checked_mul(std::mem::size_of::<f32>())?;
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(self.conv_history.as_ptr().cast::<u8>(), byte_len)
+                };
+                gpu.device_upload(history_handle, bytes).ok()?;
+                if let Ok(mut chains) = gdn_device_chains().lock() {
+                    if let Some(chain) = chains.get_mut(&key) {
+                        chain.history_on_device = true;
+                    }
+                }
+                return Some(());
+            }
+            None => {}
+        }
+        let conv_channels = self.config.conv_channels()?;
+        let value_dim = self.config.value_dim()?;
+        let zero_proj = vec![0.0f32; conv_channels + value_dim];
+        let zero_mixed = vec![0.0f32; conv_channels];
+        let zero_normalized = vec![0.0f32; value_dim];
+        let buffers: [&[f32]; 6] = [
+            &zero_proj,
+            &zero_mixed,
+            &zero_normalized,
+            &self.conv_history,
+            &self.conv,
+            &self.norm,
+        ];
+        let mut handles = [0u64; 6];
+        for (slot, buffer) in handles.iter_mut().zip(buffers) {
+            let byte_len = buffer.len().checked_mul(std::mem::size_of::<f32>())?;
+            let bytes =
+                unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_len) };
+            match gpu.upload_raw(bytes) {
+                Ok(handle) => *slot = handle,
+                Err(_) => {
+                    for handle in handles {
+                        if handle != 0 {
+                            let _ = gpu.free_raw(handle);
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        let chain = GdnDeviceChain {
+            proj_handle: handles[0],
+            mixed_handle: handles[1],
+            normalized_handle: handles[2],
+            history_handle: handles[3],
+            conv_weight_handle: handles[4],
+            norm_weight_handle: handles[5],
+            history_on_device: true,
+        };
+        match gdn_device_chains().lock() {
+            Ok(mut chains) => {
+                chains.insert(key, chain);
+                Some(())
+            }
+            Err(_) => {
+                free_gdn_device_chain(gpu, chain);
+                None
+            }
+        }
+    }
+
+    /// Fused single-token GDN decode slice: qkv+z projection output stays on
+    /// device, conv/SiLU+L2norm and recurrence+gated-RMSNorm run as two device
+    /// kernels, and out_proj consumes the normalized vector directly. Per layer
+    /// the synchronizing round trips drop from three (quad GEMV,
+    /// gdn_update_device, out_proj) to one (out_proj); the qkv/z D2H, the
+    /// out_proj input H2D and the five recurrence input H2D copies disappear.
+    ///
+    /// `Ok(None)` means a precondition was not met (rotated-dense weights,
+    /// geometry outside the kernel contract, unavailable GPU handles, bias on
+    /// qkv/z) or a device call failed; the caller then runs the unchanged
+    /// reference path. After a partially issued chain the device recurrent
+    /// state and conv history are copied back first so that fallback continues
+    /// from the correct point.
+    fn gdn_forward_device_chain(
+        &mut self,
+        projection_input: &[f32],
+    ) -> Result<Option<Vec<f32>>, Qwen4ForwardError> {
+        let config = self.config;
+        if config.rotated_dense_weights
+            || config.conv_kernel < 2
+            || config.state_size > 1024
+            || !config.state_size.is_power_of_two()
+            || config.value_heads > 128
+            || !gdn_gpu_enabled()
+            || self.qkv.bias_values().is_some()
+            || self.z.bias_values().is_some()
+        {
+            return Ok(None);
+        }
+        let Some(conv_channels) = config.conv_channels() else {
+            return Ok(None);
+        };
+        let Some(value_dim) = config.value_dim() else {
+            return Ok(None);
+        };
+        let Some(backend) = crate::cuda_backend::global_gpu_backend() else {
+            return Ok(None);
+        };
+        let alpha = self.alpha.forward(projection_input)?;
+        let beta_raw = self.beta.forward(projection_input)?;
+        let (gates, betas) = self.gdn_gates(&alpha, &beta_raw);
+        let pairing = match config.head_pairing {
+            GdnHeadPairing::Grouped => 0,
+            GdnHeadPairing::Tiled => 1,
+        };
+        let key = self.state.as_ptr() as usize;
+        let Ok(mut gpu) = backend.lock() else {
+            return Ok(None);
+        };
+        let Some((out_weight_handle, out_rows, out_cols)) =
+            self.out_proj.gpu_handle_ready(&mut gpu)
+        else {
+            return Ok(None);
+        };
+        if out_rows != config.hidden_size || out_cols != value_dim {
+            return Ok(None);
+        }
+        let Some((qkv_handle, qkv_rows, qkv_cols)) = self.qkv.gpu_handle_ready(&mut gpu) else {
+            return Ok(None);
+        };
+        if qkv_rows != conv_channels || qkv_cols != config.hidden_size {
+            return Ok(None);
+        }
+        let Some((z_handle, z_rows, z_cols)) = self.z.gpu_handle_ready(&mut gpu) else {
+            return Ok(None);
+        };
+        if z_rows != value_dim || z_cols != config.hidden_size {
+            return Ok(None);
+        }
+        let state_handle = {
+            let existing = gdn_gpu_states()
+                .lock()
+                .ok()
+                .and_then(|states| states.get(&key).copied());
+            match existing {
+                Some(handle) => Some(handle),
+                None => {
+                    let Some(byte_len) = self.state.len().checked_mul(std::mem::size_of::<f32>())
+                    else {
+                        return Ok(None);
+                    };
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(self.state.as_ptr().cast::<u8>(), byte_len)
+                    };
+                    match gpu.upload_raw(bytes) {
+                        Ok(handle) => {
+                            if let Ok(mut states) = gdn_gpu_states().lock() {
+                                states.insert(key, handle);
+                            }
+                            Some(handle)
+                        }
+                        Err(error) => {
+                            log_gdn_gpu_fallback(&error.to_string());
+                            None
+                        }
+                    }
+                }
+            }
+        };
+        let Some(state_handle) = state_handle else {
+            return Ok(None);
+        };
+        if self.gdn_ensure_device_chain(&mut gpu).is_none() {
+            return Ok(None);
+        }
+        let handles = gdn_device_chains().lock().ok().and_then(|chains| {
+            chains.get(&key).map(|chain| {
+                (
+                    chain.proj_handle,
+                    chain.mixed_handle,
+                    chain.normalized_handle,
+                    chain.history_handle,
+                    chain.norm_weight_handle,
+                    chain.conv_weight_handle,
+                )
+            })
+        });
+        let Some((proj_handle, mixed_handle, norm_handle, history_handle, norm_w, conv_w)) =
+            handles
+        else {
+            return Ok(None);
+        };
+        let project_ok = gpu
+            .gemv_f32_quad_device_out(
+                [qkv_handle, z_handle, 0, 0],
+                [conv_channels, value_dim, 0, 0],
+                projection_input,
+                config.hidden_size,
+                proj_handle,
+            )
+            .is_ok();
+        let step_ok = project_ok
+            && gpu
+                .gdn_step_device(
+                    state_handle,
+                    history_handle,
+                    proj_handle,
+                    mixed_handle,
+                    norm_w,
+                    conv_w,
+                    norm_handle,
+                    &gates,
+                    &betas,
+                    config.key_heads,
+                    config.value_heads,
+                    config.state_size,
+                    config.conv_kernel,
+                    pairing,
+                    config.l2_eps,
+                    config.rms_eps,
+                )
+                .is_ok();
+        if !step_ok {
+            gdn_chain_fallback_resync(
+                &mut gpu,
+                state_handle,
+                &mut self.state,
+                &mut self.conv_history,
+                key,
+            );
+            return Ok(None);
+        }
+        match gpu.gemv_f32_device_input(out_weight_handle, norm_handle, out_rows, out_cols) {
+            Ok(mut values) => {
+                if let Some(bias) = self.out_proj.bias_values() {
+                    for (slot, &bias) in values.iter_mut().zip(bias) {
+                        *slot += bias;
+                    }
+                }
+                log_gdn_device_chain_active();
+                Ok(Some(values))
+            }
+            Err(_) => {
+                let mut normalized = vec![0.0f32; value_dim];
+                let downloaded = {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            normalized.as_mut_ptr().cast::<u8>(),
+                            value_dim * std::mem::size_of::<f32>(),
+                        )
+                    };
+                    gpu.device_download(norm_handle, bytes).is_ok()
+                };
+                if !downloaded {
+                    gdn_chain_fallback_resync(
+                        &mut gpu,
+                        state_handle,
+                        &mut self.state,
+                        &mut self.conv_history,
+                        key,
+                    );
+                    return Ok(None);
+                }
+                drop(gpu);
+                let values = self.out_proj.forward(&normalized)?;
+                log_gdn_device_chain_active();
+                Ok(Some(values))
+            }
+        }
+    }
+
     /// Advance the layer by one token and return the projected mixer output.
     pub fn forward(&mut self, input: &[f32]) -> Result<Vec<f32>, Qwen4ForwardError> {
         let config = self.config;
@@ -3064,6 +3492,9 @@ impl GdnMixer {
             None
         };
         let projection_input = rotated_input.as_deref().unwrap_or(input);
+        if let Some(output) = self.gdn_forward_device_chain(projection_input)? {
+            return Ok(output);
+        }
         let qkv_start = std::time::Instant::now();
         let mut z_paired = None;
         let qkv_projected = if let Some((qkv_out, z_out)) =
@@ -3162,6 +3593,23 @@ impl GdnMixer {
         let state_size = config.state_size;
         let conv_kernel = config.conv_kernel;
         let history_rows = conv_kernel.saturating_sub(1);
+        // The fused single-token chain keeps conv history on device; make the
+        // CPU copy current before the reference/batch path reads it.
+        {
+            let key = self.state.as_ptr() as usize;
+            let history_on_device = gdn_device_chains()
+                .lock()
+                .ok()
+                .and_then(|chains| chains.get(&key).map(|chain| chain.history_on_device))
+                .unwrap_or(false);
+            if history_on_device {
+                if let Some(backend) = crate::cuda_backend::global_gpu_backend() {
+                    if let Ok(mut gpu) = backend.lock() {
+                        self.gdn_history_to_cpu(&mut gpu);
+                    }
+                }
+            }
+        }
         let conv_start = std::time::Instant::now();
         let mut mixed = vec![0.0f32; conv_channels];
         for channel in 0..conv_channels {
@@ -3205,18 +3653,7 @@ impl GdnMixer {
         debug_assert_eq!(v_values.len(), value_dim);
 
         let gates_start = std::time::Instant::now();
-        let mut gates = vec![0.0f32; config.value_heads];
-        let mut betas = vec![0.0f32; config.value_heads];
-        for head in 0..config.value_heads {
-            let value = alpha[head] + self.dt_bias[head];
-            let softplus = if value > 20.0 {
-                value
-            } else {
-                value.exp().ln_1p()
-            };
-            gates[head] = self.ssm_a[head] * softplus;
-            betas[head] = sigmoid(beta_raw[head]);
-        }
+        let (gates, betas) = self.gdn_gates(alpha, beta_raw);
 
         let gates_ms = gates_start.elapsed().as_secs_f64() * 1000.0;
         let recurrence_start = std::time::Instant::now();
@@ -7489,6 +7926,285 @@ mod tests {
             }
             matvec_f64(&self.out_proj, HIDDEN, HV * S, &normalized)
         }
+    }
+
+    fn gdn_test_lcg(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let unit = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+                (unit * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn gdn_test_matvec(weights: &[f32], rows: usize, cols: usize, input: &[f32]) -> Vec<f32> {
+        (0..rows)
+            .map(|row| {
+                let mut acc = 0.0f32;
+                for col in 0..cols {
+                    acc += weights[row * cols + col] * input[col];
+                }
+                acc
+            })
+            .collect()
+    }
+
+    /// Host f32 reference for one GDN decode token, in the same operation
+    /// order as `GdnMixer::forward`'s reference path (including the CPU
+    /// alpha/beta/gates computation).
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_test_reference_step(
+        hidden: usize,
+        key_heads: usize,
+        value_heads: usize,
+        state_size: usize,
+        conv_kernel: usize,
+        pairing: GdnHeadPairing,
+        qkv_w: &[f32],
+        z_w: &[f32],
+        alpha_w: &[f32],
+        beta_w: &[f32],
+        out_w: &[f32],
+        conv: &[f32],
+        ssm_a: &[f32],
+        dt_bias: &[f32],
+        norm: &[f32],
+        state: &mut [f32],
+        history: &mut [f32],
+        input: &[f32],
+    ) -> Vec<f32> {
+        let qk_dim = key_heads * state_size;
+        let value_dim = value_heads * state_size;
+        let channels = 2 * qk_dim + value_dim;
+        let qkv = gdn_test_matvec(qkv_w, channels, hidden, input);
+        let z = gdn_test_matvec(z_w, value_dim, hidden, input);
+        let alpha = gdn_test_matvec(alpha_w, value_heads, hidden, input);
+        let beta_raw = gdn_test_matvec(beta_w, value_heads, hidden, input);
+        let history_rows = conv_kernel - 1;
+        let mut mixed = vec![0.0f32; channels];
+        for channel in 0..channels {
+            let mut acc = 0.0f32;
+            for tap in 0..history_rows {
+                acc += history[channel * history_rows + tap] * conv[channel * conv_kernel + tap];
+            }
+            acc += qkv[channel] * conv[channel * conv_kernel + conv_kernel - 1];
+            let gate = 1.0f32 / (1.0 + (-acc).exp());
+            mixed[channel] = acc * gate;
+            for tap in 0..history_rows - 1 {
+                history[channel * history_rows + tap] = history[channel * history_rows + tap + 1];
+            }
+            history[channel * history_rows + history_rows - 1] = qkv[channel];
+        }
+        let qk_scale = 1.0f32 / (state_size as f32).sqrt();
+        for head in 0..2 * key_heads {
+            let base = head * state_size;
+            let mut sum_sq = 0.0f32;
+            for &value in &mixed[base..base + state_size] {
+                sum_sq += value * value;
+            }
+            let inv = 1.0f32 / (sum_sq + 1e-6).sqrt();
+            for value in &mut mixed[base..base + state_size] {
+                *value *= inv;
+                if head < key_heads {
+                    *value *= qk_scale;
+                }
+            }
+        }
+        let mut gates = vec![0.0f32; value_heads];
+        let mut betas = vec![0.0f32; value_heads];
+        for head in 0..value_heads {
+            let value = alpha[head] + dt_bias[head];
+            let softplus = if value > 20.0 {
+                value
+            } else {
+                value.exp().ln_1p()
+            };
+            gates[head] = ssm_a[head] * softplus;
+            betas[head] = 1.0f32 / (1.0 + (-beta_raw[head]).exp());
+        }
+        let group = value_heads / key_heads;
+        let mut recurrent = vec![0.0f32; value_dim];
+        for head in 0..value_heads {
+            let source = match pairing {
+                GdnHeadPairing::Grouped => head / group,
+                GdnHeadPairing::Tiled => head % key_heads,
+            };
+            let decay = gates[head].exp();
+            let beta = betas[head];
+            let head_state = head * state_size * state_size;
+            for column in 0..state_size {
+                let mut sk = 0.0f32;
+                for row in 0..state_size {
+                    let slot = head_state + row * state_size + column;
+                    state[slot] *= decay;
+                    sk += state[slot] * mixed[qk_dim + source * state_size + row];
+                }
+                let delta = (mixed[2 * qk_dim + head * state_size + column] - sk) * beta;
+                let mut dot_value = 0.0f32;
+                for row in 0..state_size {
+                    let slot = head_state + row * state_size + column;
+                    state[slot] += mixed[qk_dim + source * state_size + row] * delta;
+                    dot_value += state[slot] * mixed[source * state_size + row];
+                }
+                recurrent[head * state_size + column] = dot_value;
+            }
+        }
+        let mut normalized = vec![0.0f32; value_dim];
+        for head in 0..value_heads {
+            let base = head * state_size;
+            let mut sum_sq = 0.0f32;
+            for &value in &recurrent[base..base + state_size] {
+                sum_sq += value * value;
+            }
+            let scale = 1.0f32 / (sum_sq / state_size as f32 + 1e-5).sqrt();
+            for column in 0..state_size {
+                let gate = 1.0f32 / (1.0 + (-z[base + column]).exp());
+                normalized[base + column] = recurrent[base + column] * scale * norm[column] * gate;
+            }
+        }
+        gdn_test_matvec(out_w, hidden, value_dim, &normalized)
+    }
+
+    /// End-to-end GDN device-chain parity: a GdnMixer whose qkv/z/out_proj
+    /// matrices all clear the default GPU dense threshold must run its fused
+    /// single-token chain, stay within tolerance of the scalar reference for
+    /// three tokens, then hand conv history and recurrent state correctly to
+    /// `forward_batch` and back to the chain. Skipped without CUDA.
+    #[test]
+    fn gdn_device_chain_matches_scalar_reference_when_cuda_available() {
+        let backend = crate::cuda_backend::CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping GDN device-chain parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        const HIDDEN: usize = 512;
+        const KEY_HEADS: usize = 2;
+        const VALUE_HEADS: usize = 8;
+        const STATE_SIZE: usize = 64;
+        const CONV_KERNEL: usize = 4;
+        const PAIRING: GdnHeadPairing = GdnHeadPairing::Tiled;
+        let qk_dim = KEY_HEADS * STATE_SIZE;
+        let value_dim = VALUE_HEADS * STATE_SIZE;
+        let channels = 2 * qk_dim + value_dim;
+        let qkv_w = gdn_test_lcg(channels * HIDDEN, 11, 0.15);
+        let z_w = gdn_test_lcg(value_dim * HIDDEN, 12, 0.15);
+        let alpha_w = gdn_test_lcg(VALUE_HEADS * HIDDEN, 13, 0.15);
+        let beta_w = gdn_test_lcg(VALUE_HEADS * HIDDEN, 14, 0.15);
+        let out_w = gdn_test_lcg(HIDDEN * value_dim, 15, 0.15);
+        let conv = gdn_test_lcg(channels * CONV_KERNEL, 16, 0.3);
+        let ssm_a: Vec<f32> = (0..VALUE_HEADS)
+            .map(|head| -0.25 - 0.05 * head as f32)
+            .collect();
+        let dt_bias: Vec<f32> = (0..VALUE_HEADS)
+            .map(|head| 0.1 * ((head % 3) as f32 - 1.0))
+            .collect();
+        let norm: Vec<f32> = (0..STATE_SIZE)
+            .map(|index| 1.0 - 0.5 * index as f32 / STATE_SIZE as f32)
+            .collect();
+        let linear = |rows: usize, cols: usize, data: Vec<f32>| {
+            Linear::new(
+                Matrix::new(rows, cols, data).expect("GDN test matrix"),
+                None,
+            )
+            .expect("GDN test linear")
+        };
+        let config = GdnConfig {
+            hidden_size: HIDDEN,
+            key_heads: KEY_HEADS,
+            value_heads: VALUE_HEADS,
+            state_size: STATE_SIZE,
+            conv_kernel: CONV_KERNEL,
+            rms_eps: 1e-5,
+            l2_eps: 1e-6,
+            head_pairing: PAIRING,
+            rotated_dense_weights: false,
+        };
+        let mut mixer = GdnMixer::new(
+            config,
+            GdnWeights {
+                qkv: linear(channels, HIDDEN, qkv_w.clone()),
+                z: linear(value_dim, HIDDEN, z_w.clone()),
+                alpha: linear(VALUE_HEADS, HIDDEN, alpha_w.clone()),
+                beta: linear(VALUE_HEADS, HIDDEN, beta_w.clone()),
+                out_proj: linear(HIDDEN, value_dim, out_w.clone()),
+                conv: conv.clone(),
+                ssm_a: ssm_a.clone(),
+                dt_bias: dt_bias.clone(),
+                norm: norm.clone(),
+            },
+        )
+        .expect("build GPU GDN mixer");
+        let mut reference_state = vec![0.0f32; VALUE_HEADS * STATE_SIZE * STATE_SIZE];
+        let mut reference_history = vec![0.0f32; channels * (CONV_KERNEL - 1)];
+        let step_reference =
+            |token: usize, state: &mut [f32], history: &mut [f32]| -> (Vec<f32>, Vec<f32>) {
+                let input = gdn_test_lcg(HIDDEN, 0x9000 + token as u64, 1.0);
+                let expected = gdn_test_reference_step(
+                    HIDDEN,
+                    KEY_HEADS,
+                    VALUE_HEADS,
+                    STATE_SIZE,
+                    CONV_KERNEL,
+                    PAIRING,
+                    &qkv_w,
+                    &z_w,
+                    &alpha_w,
+                    &beta_w,
+                    &out_w,
+                    &conv,
+                    &ssm_a,
+                    &dt_bias,
+                    &norm,
+                    state,
+                    history,
+                    &input,
+                );
+                (input, expected)
+            };
+        for token in 0..3usize {
+            let (input, expected) =
+                step_reference(token, &mut reference_state, &mut reference_history);
+            let actual = mixer.forward(&input).expect("GDN chain forward");
+            assert_close(
+                &actual,
+                &as_f64(&expected),
+                2e-3,
+                &format!("GDN chain token {token}"),
+            );
+        }
+        // Device history must hand over to the batch path, and the batch path's
+        // CPU history must upload back into the chain on the next token.
+        let (batch_input, batch_expected) =
+            step_reference(3, &mut reference_state, &mut reference_history);
+        let batch_actual = mixer
+            .forward_batch(&[batch_input])
+            .expect("GDN batch after chain");
+        assert_close(
+            &batch_actual[0],
+            &as_f64(&batch_expected),
+            2e-3,
+            "GDN batch after chain token 3",
+        );
+        let key = mixer.state.as_ptr() as usize;
+        let history_on_device = gdn_device_chains()
+            .lock()
+            .ok()
+            .and_then(|chains| chains.get(&key).map(|chain| chain.history_on_device))
+            .unwrap_or(true);
+        assert!(
+            !history_on_device,
+            "batch path must leave CPU history authoritative"
+        );
+        let (input, expected) = step_reference(4, &mut reference_state, &mut reference_history);
+        let actual = mixer.forward(&input).expect("GDN chain after batch");
+        assert_close(&actual, &as_f64(&expected), 2e-3, "GDN chain token 4");
     }
 
     #[test]

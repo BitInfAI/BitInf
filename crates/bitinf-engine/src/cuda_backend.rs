@@ -101,6 +101,8 @@ pub const CUDA_KERNEL_NAMES: &[&str] = &[
     "bi_attention_weighted_sum_f32",
     "bi_rmsnorm_f32",
     "bi_gdn_update",
+    "bi_gdn_conv_l2norm",
+    "bi_gdn_update_gated_norm",
 ];
 
 /// C ABI symbols exported by the compiled CUDA launcher library and resolved
@@ -126,6 +128,11 @@ pub const CUDA_LAUNCHER_SYMBOLS: &[&str] = &[
     "bi_cuda_gemv_f32_dual_device",
     "bi_cuda_gemv_f32_quad_device",
     "bi_cuda_gemv_f32_multi_device",
+    "bi_cuda_gemv_f32_quad_device_out",
+    "bi_cuda_gemv_f32_device_input",
+    "bi_cuda_gdn_step_device",
+    "bi_cuda_device_download",
+    "bi_cuda_device_upload",
 ];
 
 /// Typed failure of CUDA probing, validation, or device execution.
@@ -585,6 +592,45 @@ struct CudaLaunchFns {
         *mut c_char,
         usize,
     ) -> c_int,
+    gemv_f32_quad_device_out: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        *const f32,
+        u64,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *mut c_char,
+        usize,
+    ) -> c_int,
+    gemv_f32_device_input:
+        unsafe extern "C" fn(u64, u64, *mut f32, c_int, c_int, *mut c_char, usize) -> c_int,
+    gdn_step_device: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        *const f32,
+        *const f32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        f32,
+        *mut c_char,
+        usize,
+    ) -> c_int,
+    device_download: unsafe extern "C" fn(u64, *mut c_void, usize, *mut c_char, usize) -> c_int,
+    device_upload: unsafe extern "C" fn(u64, *const c_void, usize, *mut c_char, usize) -> c_int,
     softmax_f32: unsafe extern "C" fn(*const f32, *mut f32, c_int, *mut c_char, usize) -> c_int,
     attention_f32: unsafe extern "C" fn(
         *const f32,
@@ -796,6 +842,11 @@ impl CudaDynamicRuntime {
                 gemv_f32_dual_device: library.symbol("bi_cuda_gemv_f32_dual_device")?,
                 gemv_f32_quad_device: library.symbol("bi_cuda_gemv_f32_quad_device")?,
                 gemv_f32_multi_device: library.symbol("bi_cuda_gemv_f32_multi_device")?,
+                gemv_f32_quad_device_out: library.symbol("bi_cuda_gemv_f32_quad_device_out")?,
+                gemv_f32_device_input: library.symbol("bi_cuda_gemv_f32_device_input")?,
+                gdn_step_device: library.symbol("bi_cuda_gdn_step_device")?,
+                device_download: library.symbol("bi_cuda_device_download")?,
+                device_upload: library.symbol("bi_cuda_device_upload")?,
             }
         })
     }
@@ -1633,6 +1684,197 @@ impl CudaDynamicRuntime {
         Ok(out)
     }
 
+    /// Run the two-to-four-matrix GEMV whose output stays in the device buffer
+    /// `out_handle`. Only the input vector is copied H2D; this call neither
+    /// synchronizes nor copies the result back.
+    fn gemv_f32_quad_device_out(
+        &self,
+        handles: [u64; 4],
+        rows: [usize; 4],
+        vector: &[f32],
+        cols: usize,
+        out_handle: u64,
+    ) -> Result<(), CudaError> {
+        let rows_i = rows
+            .iter()
+            .map(|&value| {
+                c_int::try_from(value).map_err(|_| {
+                    CudaError::shape(
+                        "gemv_f32_quad_device_out",
+                        format!("rows {value} exceeds i32"),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let cols_i = c_int::try_from(cols).map_err(|_| {
+            CudaError::shape("gemv_f32_quad_device_out", "cols exceeds i32".to_string())
+        })?;
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.gemv_f32_quad_device_out)(
+                handles[0],
+                handles[1],
+                handles[2],
+                handles[3],
+                vector.as_ptr(),
+                out_handle,
+                rows_i[0],
+                rows_i[1],
+                rows_i[2],
+                rows_i[3],
+                cols_i,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(
+                "gemv_f32_quad_device_out",
+                code,
+                &error_buffer,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run a dense F32 GEMV whose input vector already lives in device memory
+    /// and copy the result back to host with one synchronize.
+    fn gemv_f32_device_input(
+        &self,
+        handle: u64,
+        input_handle: u64,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        let rows_i = c_int::try_from(rows).map_err(|_| {
+            CudaError::shape("gemv_f32_device_input", format!("rows {rows} exceeds i32"))
+        })?;
+        let cols_i = c_int::try_from(cols).map_err(|_| {
+            CudaError::shape("gemv_f32_device_input", "cols exceeds i32".to_string())
+        })?;
+        let mut out = vec![0.0f32; rows];
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.gemv_f32_device_input)(
+                handle,
+                input_handle,
+                out.as_mut_ptr(),
+                rows_i,
+                cols_i,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error(
+                "gemv_f32_device_input",
+                code,
+                &error_buffer,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Launch the two-kernel device-resident GDN decode step. All activation
+    /// buffers are device handles; gates/betas are passed by value in the
+    /// kernel parameter buffer. No synchronize or copy-back happens here.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_step_device(
+        &self,
+        state_handle: u64,
+        history_handle: u64,
+        proj_handle: u64,
+        mixed_handle: u64,
+        norm_weight_handle: u64,
+        conv_weight_handle: u64,
+        out_handle: u64,
+        gates: &[f32],
+        betas: &[f32],
+        key_heads: usize,
+        value_heads: usize,
+        state_size: usize,
+        conv_kernel: usize,
+        head_pairing: i32,
+        l2_eps: f32,
+        rms_eps: f32,
+    ) -> Result<(), CudaError> {
+        let key_heads_i = c_int::try_from(key_heads).map_err(|_| {
+            CudaError::shape("gdn_step_device", "key_heads exceeds i32".to_string())
+        })?;
+        let value_heads_i = c_int::try_from(value_heads).map_err(|_| {
+            CudaError::shape("gdn_step_device", "value_heads exceeds i32".to_string())
+        })?;
+        let state_size_i = c_int::try_from(state_size).map_err(|_| {
+            CudaError::shape("gdn_step_device", "state_size exceeds i32".to_string())
+        })?;
+        let conv_kernel_i = c_int::try_from(conv_kernel).map_err(|_| {
+            CudaError::shape("gdn_step_device", "conv_kernel exceeds i32".to_string())
+        })?;
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.gdn_step_device)(
+                state_handle,
+                history_handle,
+                proj_handle,
+                mixed_handle,
+                norm_weight_handle,
+                conv_weight_handle,
+                out_handle,
+                gates.as_ptr(),
+                betas.as_ptr(),
+                key_heads_i,
+                value_heads_i,
+                state_size_i,
+                conv_kernel_i,
+                head_pairing,
+                l2_eps,
+                rms_eps,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error("gdn_step_device", code, &error_buffer));
+        }
+        Ok(())
+    }
+
+    /// Synchronize once and copy an arbitrary device buffer back to host.
+    fn device_download(&self, handle: u64, out: &mut [u8]) -> Result<(), CudaError> {
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.device_download)(
+                handle,
+                out.as_mut_ptr().cast::<c_void>(),
+                out.len(),
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error("device_download", code, &error_buffer));
+        }
+        Ok(())
+    }
+
+    /// Copy host bytes into an existing device buffer (no allocation).
+    fn device_upload(&self, handle: u64, data: &[u8]) -> Result<(), CudaError> {
+        let mut error_buffer = [0 as c_char; 512];
+        let code = unsafe {
+            (self.fns.device_upload)(
+                handle,
+                data.as_ptr().cast::<c_void>(),
+                data.len(),
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if code != 0 {
+            return Err(Self::launch_error("device_upload", code, &error_buffer));
+        }
+        Ok(())
+    }
+
     fn rms_norm_f32(&self, input: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>, CudaError> {
         let n = c_int::try_from(input.len()).map_err(|_| {
             CudaError::shape("rms_norm_f32", format!("n {} exceeds i32", input.len()))
@@ -1772,6 +2014,58 @@ impl CudaDynamicRuntime {
         _cols: usize,
     ) -> Result<Vec<f32>, CudaError> {
         Err(Self::unavailable("gemv_f32_multi_device"))
+    }
+
+    fn gemv_f32_quad_device_out(
+        &self,
+        _handles: [u64; 4],
+        _rows: [usize; 4],
+        _vector: &[f32],
+        _cols: usize,
+        _out_handle: u64,
+    ) -> Result<(), CudaError> {
+        Err(Self::unavailable("gemv_f32_quad_device_out"))
+    }
+
+    fn gemv_f32_device_input(
+        &self,
+        _handle: u64,
+        _input_handle: u64,
+        _rows: usize,
+        _cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(Self::unavailable("gemv_f32_device_input"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_step_device(
+        &self,
+        _state_handle: u64,
+        _history_handle: u64,
+        _proj_handle: u64,
+        _mixed_handle: u64,
+        _norm_weight_handle: u64,
+        _conv_weight_handle: u64,
+        _out_handle: u64,
+        _gates: &[f32],
+        _betas: &[f32],
+        _key_heads: usize,
+        _value_heads: usize,
+        _state_size: usize,
+        _conv_kernel: usize,
+        _head_pairing: i32,
+        _l2_eps: f32,
+        _rms_eps: f32,
+    ) -> Result<(), CudaError> {
+        Err(Self::unavailable("gdn_step_device"))
+    }
+
+    fn device_download(&self, _handle: u64, _out: &mut [u8]) -> Result<(), CudaError> {
+        Err(Self::unavailable("device_download"))
+    }
+
+    fn device_upload(&self, _handle: u64, _data: &[u8]) -> Result<(), CudaError> {
+        Err(Self::unavailable("device_upload"))
     }
 
     fn rms_norm_f32(
@@ -2311,6 +2605,112 @@ impl CudaBackend {
             Some(device) => device
                 .runtime
                 .gemv_f32_multi_device(handle, vectors, tokens, rows, cols),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Run a dense-matrix GEMV chain step whose concatenated output stays in
+    /// the device buffer `out_handle` (no synchronize, no D2H).
+    pub fn gemv_f32_quad_device_out(
+        &self,
+        handles: [u64; 4],
+        rows: [usize; 4],
+        vector: &[f32],
+        cols: usize,
+        out_handle: u64,
+    ) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device
+                .runtime
+                .gemv_f32_quad_device_out(handles, rows, vector, cols, out_handle),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Run a dense-matrix GEMV whose input vector is already on the device and
+    /// return the host output after one synchronize.
+    pub fn gemv_f32_device_input(
+        &self,
+        handle: u64,
+        input_handle: u64,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device
+                .runtime
+                .gemv_f32_device_input(handle, input_handle, rows, cols),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Launch the device-resident GDN decode step (conv + L2norm, recurrence +
+    /// gated RMSNorm). No synchronize or host copy happens in this call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_device(
+        &self,
+        state_handle: u64,
+        history_handle: u64,
+        proj_handle: u64,
+        mixed_handle: u64,
+        norm_weight_handle: u64,
+        conv_weight_handle: u64,
+        out_handle: u64,
+        gates: &[f32],
+        betas: &[f32],
+        key_heads: usize,
+        value_heads: usize,
+        state_size: usize,
+        conv_kernel: usize,
+        head_pairing: i32,
+        l2_eps: f32,
+        rms_eps: f32,
+    ) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.gdn_step_device(
+                state_handle,
+                history_handle,
+                proj_handle,
+                mixed_handle,
+                norm_weight_handle,
+                conv_weight_handle,
+                out_handle,
+                gates,
+                betas,
+                key_heads,
+                value_heads,
+                state_size,
+                conv_kernel,
+                head_pairing,
+                l2_eps,
+                rms_eps,
+            ),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Synchronize once and copy a device buffer back to host bytes.
+    pub fn device_download(&self, handle: u64, out: &mut [u8]) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.device_download(handle, out),
+            None => Err(CudaError::Unavailable {
+                detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
+            }),
+        }
+    }
+
+    /// Copy host bytes into an existing device buffer (no allocation).
+    pub fn device_upload(&self, handle: u64, data: &[u8]) -> Result<(), CudaError> {
+        match self.device.as_ref() {
+            Some(device) => device.runtime.device_upload(handle, data),
             None => Err(CudaError::Unavailable {
                 detail: format!("CUDA CPU fallback: {}", self.fallback_reason),
             }),
@@ -3247,7 +3647,7 @@ mod tests {
                 "missing kernel {name}"
             );
         }
-        assert_eq!(CUDA_KERNEL_NAMES.len(), 15);
+        assert_eq!(CUDA_KERNEL_NAMES.len(), 17);
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_dual"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gemv_f32_quad"));
@@ -3264,6 +3664,8 @@ mod tests {
         assert!(CUDA_KERNEL_SOURCE.contains("bi_attention_weighted_sum_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_rmsnorm_f32"));
         assert!(CUDA_KERNEL_SOURCE.contains("bi_gdn_update"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_gdn_conv_l2norm"));
+        assert!(CUDA_KERNEL_SOURCE.contains("bi_gdn_update_gated_norm"));
         for symbol in CUDA_LAUNCHER_SYMBOLS {
             assert!(
                 CUDA_KERNEL_SOURCE.contains(symbol),
@@ -3785,5 +4187,332 @@ mod tests {
             error.contains("dlopen") || error.contains("LoadLibraryW"),
             "unexpected loader error: {error}"
         );
+    }
+
+    fn gdn_chain_lcg(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let unit = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+                (unit * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn gdn_chain_upload(backend: &CudaBackend, data: &[f32]) -> u64 {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) };
+        backend.upload_raw(bytes).expect("upload GDN chain buffer")
+    }
+
+    fn gdn_chain_download(backend: &CudaBackend, handle: u64, out: &mut [f32]) {
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
+        backend
+            .device_download(handle, bytes)
+            .expect("download GDN chain buffer");
+    }
+
+    fn gdn_chain_matvec(weights: &[f32], rows: usize, cols: usize, input: &[f32]) -> Vec<f32> {
+        (0..rows)
+            .map(|row| {
+                let mut acc = 0.0f32;
+                for col in 0..cols {
+                    acc += weights[row * cols + col] * input[col];
+                }
+                acc
+            })
+            .collect()
+    }
+
+    /// Host f32 reference for one GDN decode token: projections, conv+SiLU,
+    /// L2 norm, gates, recurrence, gated RMSNorm and out_proj, in the same
+    /// operation order as `GdnMixer::forward`'s CPU path.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_chain_host_step(
+        hidden: usize,
+        key_heads: usize,
+        value_heads: usize,
+        state_size: usize,
+        conv_kernel: usize,
+        head_pairing: i32,
+        weights: (&[f32], &[f32], &[f32], &[f32], &[f32]),
+        conv: &[f32],
+        ssm_a: &[f32],
+        dt_bias: &[f32],
+        norm: &[f32],
+        state: &mut [f32],
+        history: &mut [f32],
+        input: &[f32],
+    ) -> Vec<f32> {
+        let (qkv_w, z_w, alpha_w, beta_w, out_w) = weights;
+        let qk_dim = key_heads * state_size;
+        let value_dim = value_heads * state_size;
+        let channels = 2 * qk_dim + value_dim;
+        let qkv = gdn_chain_matvec(qkv_w, channels, hidden, input);
+        let z = gdn_chain_matvec(z_w, value_dim, hidden, input);
+        let alpha = gdn_chain_matvec(alpha_w, value_heads, hidden, input);
+        let beta_raw = gdn_chain_matvec(beta_w, value_heads, hidden, input);
+        let history_rows = conv_kernel - 1;
+        let mut mixed = vec![0.0f32; channels];
+        for channel in 0..channels {
+            let mut acc = 0.0f32;
+            for tap in 0..history_rows {
+                acc += history[channel * history_rows + tap] * conv[channel * conv_kernel + tap];
+            }
+            acc += qkv[channel] * conv[channel * conv_kernel + conv_kernel - 1];
+            let sigmoid = 1.0f32 / (1.0 + (-acc).exp());
+            mixed[channel] = acc * sigmoid;
+            for tap in 0..history_rows - 1 {
+                history[channel * history_rows + tap] = history[channel * history_rows + tap + 1];
+            }
+            history[channel * history_rows + history_rows - 1] = qkv[channel];
+        }
+        let qk_scale = 1.0f32 / (state_size as f32).sqrt();
+        for head in 0..2 * key_heads {
+            let base = head * state_size;
+            let mut sum_sq = 0.0f32;
+            for &value in &mixed[base..base + state_size] {
+                sum_sq += value * value;
+            }
+            let inv = 1.0f32 / (sum_sq + 1e-6).sqrt();
+            for value in &mut mixed[base..base + state_size] {
+                *value *= inv;
+                if head < key_heads {
+                    *value *= qk_scale;
+                }
+            }
+        }
+        let mut gates = vec![0.0f32; value_heads];
+        let mut betas = vec![0.0f32; value_heads];
+        for head in 0..value_heads {
+            let value = alpha[head] + dt_bias[head];
+            let softplus = if value > 20.0 {
+                value
+            } else {
+                value.exp().ln_1p()
+            };
+            gates[head] = ssm_a[head] * softplus;
+            betas[head] = 1.0f32 / (1.0 + (-beta_raw[head]).exp());
+        }
+        let mut recurrent = vec![0.0f32; value_dim];
+        for head in 0..value_heads {
+            let source = if head_pairing == 0 {
+                head / (value_heads / key_heads)
+            } else {
+                head % key_heads
+            };
+            let decay = gates[head].exp();
+            let beta = betas[head];
+            let head_state = head * state_size * state_size;
+            for column in 0..state_size {
+                let mut sk = 0.0f32;
+                for row in 0..state_size {
+                    let slot = head_state + row * state_size + column;
+                    state[slot] *= decay;
+                    sk += state[slot] * mixed[qk_dim + source * state_size + row];
+                }
+                let delta = (mixed[2 * qk_dim + head * state_size + column] - sk) * beta;
+                let mut dot_value = 0.0f32;
+                for row in 0..state_size {
+                    let slot = head_state + row * state_size + column;
+                    state[slot] += mixed[qk_dim + source * state_size + row] * delta;
+                    dot_value += state[slot] * mixed[source * state_size + row];
+                }
+                recurrent[head * state_size + column] = dot_value;
+            }
+        }
+        let mut normalized = vec![0.0f32; value_dim];
+        for head in 0..value_heads {
+            let base = head * state_size;
+            let mut sum_sq = 0.0f32;
+            for &value in &recurrent[base..base + state_size] {
+                sum_sq += value * value;
+            }
+            let scale = 1.0f32 / (sum_sq / state_size as f32 + 1e-5).sqrt();
+            for column in 0..state_size {
+                let gate = 1.0f32 / (1.0 + (-z[base + column]).exp());
+                normalized[base + column] = recurrent[base + column] * scale * norm[column] * gate;
+            }
+        }
+        gdn_chain_matvec(out_w, hidden, value_dim, &normalized)
+    }
+
+    fn assert_f32_close(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length");
+        let mut max_difference = 0.0f32;
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            let difference = (actual - expected).abs();
+            max_difference = max_difference.max(difference);
+            assert!(
+                difference <= tolerance,
+                "{label}[{index}]: got {actual}, expected {expected}, difference {difference}"
+            );
+        }
+        println!("{label}: max |difference| = {max_difference:.3e}");
+    }
+
+    /// Device parity for the fused GDN decode chain primitives:
+    /// `gemv_f32_quad_device_out` (output stays on device) ->
+    /// `gdn_step_device` (conv+SiLU+L2norm, recurrence+gated RMSNorm) ->
+    /// `gemv_f32_device_input` (out_proj reads the normalized device vector),
+    /// including the device-resident recurrent state and conv history across
+    /// three tokens. Skipped when no CUDA device/launcher/module is available.
+    #[test]
+    fn gdn_device_chain_matches_host_reference_when_cuda_available() {
+        let backend = CudaBackend::open();
+        if !backend.is_accelerated() {
+            eprintln!(
+                "skipping CUDA GDN device-chain parity: {:?}",
+                backend.fallback_reason()
+            );
+            return;
+        }
+        const HIDDEN: usize = 32;
+        const KEY_HEADS: usize = 2;
+        const VALUE_HEADS: usize = 4;
+        const STATE_SIZE: usize = 8;
+        const CONV_KERNEL: usize = 4;
+        const PAIRING: i32 = 1;
+        let qk_dim = KEY_HEADS * STATE_SIZE;
+        let value_dim = VALUE_HEADS * STATE_SIZE;
+        let channels = 2 * qk_dim + value_dim;
+        let history_rows = CONV_KERNEL - 1;
+        let qkv_w = gdn_chain_lcg(channels * HIDDEN, 0x1111, 0.25);
+        let z_w = gdn_chain_lcg(value_dim * HIDDEN, 0x2222, 0.25);
+        let alpha_w = gdn_chain_lcg(VALUE_HEADS * HIDDEN, 0x3333, 0.25);
+        let beta_w = gdn_chain_lcg(VALUE_HEADS * HIDDEN, 0x4444, 0.25);
+        let out_w = gdn_chain_lcg(HIDDEN * value_dim, 0x5555, 0.25);
+        let conv_w = gdn_chain_lcg(channels * CONV_KERNEL, 0x6666, 0.25);
+        let ssm_a: Vec<f32> = (0..VALUE_HEADS)
+            .map(|head| -0.25 - 0.05 * head as f32)
+            .collect();
+        let dt_bias: Vec<f32> = (0..VALUE_HEADS)
+            .map(|head| 0.1 * ((head % 3) as f32 - 1.0))
+            .collect();
+        let norm_w: Vec<f32> = (0..STATE_SIZE)
+            .map(|index| 1.0 - 0.5 * index as f32 / STATE_SIZE as f32)
+            .collect();
+
+        let qkv_h = gdn_chain_upload(&backend, &qkv_w);
+        let z_h = gdn_chain_upload(&backend, &z_w);
+        let out_h = gdn_chain_upload(&backend, &out_w);
+        let conv_h = gdn_chain_upload(&backend, &conv_w);
+        let norm_h = gdn_chain_upload(&backend, &norm_w);
+        let proj_h = gdn_chain_upload(&backend, &vec![0.0f32; channels + value_dim]);
+        let mixed_h = gdn_chain_upload(&backend, &vec![0.0f32; channels]);
+        let normalized_h = gdn_chain_upload(&backend, &vec![0.0f32; value_dim]);
+        let mut host_state = vec![0.0f32; VALUE_HEADS * STATE_SIZE * STATE_SIZE];
+        let mut host_history = vec![0.0f32; channels * history_rows];
+        let state_h = gdn_chain_upload(&backend, &host_state);
+        let history_h = gdn_chain_upload(&backend, &host_history);
+
+        for token in 0..3usize {
+            let input = gdn_chain_lcg(HIDDEN, 0x7000 + token as u64, 1.0);
+            let alpha = gdn_chain_matvec(&alpha_w, VALUE_HEADS, HIDDEN, &input);
+            let beta_raw = gdn_chain_matvec(&beta_w, VALUE_HEADS, HIDDEN, &input);
+            let (gates, betas): (Vec<f32>, Vec<f32>) = (0..VALUE_HEADS)
+                .map(|head| {
+                    let value = alpha[head] + dt_bias[head];
+                    let softplus = if value > 20.0 {
+                        value
+                    } else {
+                        value.exp().ln_1p()
+                    };
+                    (
+                        ssm_a[head] * softplus,
+                        1.0f32 / (1.0 + (-beta_raw[head]).exp()),
+                    )
+                })
+                .unzip();
+            backend
+                .gemv_f32_quad_device_out(
+                    [qkv_h, z_h, 0, 0],
+                    [channels, value_dim, 0, 0],
+                    &input,
+                    HIDDEN,
+                    proj_h,
+                )
+                .expect("device quad GEMV with device output");
+            backend
+                .gdn_step_device(
+                    state_h,
+                    history_h,
+                    proj_h,
+                    mixed_h,
+                    norm_h,
+                    conv_h,
+                    normalized_h,
+                    &gates,
+                    &betas,
+                    KEY_HEADS,
+                    VALUE_HEADS,
+                    STATE_SIZE,
+                    CONV_KERNEL,
+                    PAIRING,
+                    1e-6,
+                    1e-5,
+                )
+                .expect("device GDN step");
+            let actual = backend
+                .gemv_f32_device_input(out_h, normalized_h, HIDDEN, value_dim)
+                .expect("device-input out_proj");
+            let expected = gdn_chain_host_step(
+                HIDDEN,
+                KEY_HEADS,
+                VALUE_HEADS,
+                STATE_SIZE,
+                CONV_KERNEL,
+                PAIRING,
+                (&qkv_w, &z_w, &alpha_w, &beta_w, &out_w),
+                &conv_w,
+                &ssm_a,
+                &dt_bias,
+                &norm_w,
+                &mut host_state,
+                &mut host_history,
+                &input,
+            );
+            assert_f32_close(
+                &actual,
+                &expected,
+                1e-4,
+                &format!("GDN device chain token {token} output"),
+            );
+        }
+        let mut device_state = vec![0.0f32; host_state.len()];
+        gdn_chain_download(&backend, state_h, &mut device_state);
+        assert_f32_close(
+            &device_state,
+            &host_state,
+            1e-4,
+            "GDN device chain final state",
+        );
+        let mut device_history = vec![0.0f32; host_history.len()];
+        gdn_chain_download(&backend, history_h, &mut device_history);
+        assert_f32_close(
+            &device_history,
+            &host_history,
+            1e-4,
+            "GDN device chain final conv history",
+        );
+
+        for handle in [
+            qkv_h,
+            z_h,
+            out_h,
+            conv_h,
+            norm_h,
+            proj_h,
+            mixed_h,
+            normalized_h,
+            state_h,
+            history_h,
+        ] {
+            let _ = backend.free_raw(handle);
+        }
     }
 }

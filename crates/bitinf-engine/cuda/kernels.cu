@@ -1083,6 +1083,148 @@ extern "C" __global__ void bi_gdn_update(
     out[(long long)head * state_size + column] = dot_value;
 }
 
+// Fused GDN decode step, first kernel: per-channel causal convolution +
+// SiLU (updating the device-resident conv history) followed by the L2
+// normalization of each q/k head. One block owns one q, k or v head; the
+// channels of a head are contiguous in `qkv` and `mixed`. `state_size` must be
+// a power of two (the block tree reduction below assumes it), matching the
+// Rust caller's guard. Layouts mirror the CPU reference in qwen4_forward.rs.
+extern "C" __global__ void bi_gdn_conv_l2norm(
+    const float *qkv,
+    const float *conv_weight,
+    float *conv_history,
+    float *mixed,
+    int key_heads,
+    int value_heads,
+    int state_size,
+    int conv_kernel,
+    float l2_eps)
+{
+    int head_block = (int)blockIdx.x;
+    int column = (int)threadIdx.x;
+    if (column >= state_size) {
+        return;
+    }
+    int qk_heads = key_heads * 2;
+    int qk_dim = key_heads * state_size;
+    bool is_q = head_block < key_heads;
+    bool is_v = head_block >= qk_heads;
+    int channel;
+    if (head_block < qk_heads) {
+        channel = head_block * state_size + column;
+    } else {
+        channel = 2 * qk_dim + (head_block - qk_heads) * state_size + column;
+    }
+    int history_rows = conv_kernel - 1;
+    const float *weights = conv_weight + (long long)channel * conv_kernel;
+    float acc = 0.0f;
+    if (history_rows > 0) {
+        float *history = conv_history + (long long)channel * history_rows;
+        for (int tap = 0; tap < history_rows; ++tap) {
+            acc += history[tap] * weights[tap];
+        }
+        for (int tap = 0; tap < history_rows - 1; ++tap) {
+            history[tap] = history[tap + 1];
+        }
+        history[history_rows - 1] = qkv[channel];
+    }
+    if (conv_kernel > 0) {
+        acc += qkv[channel] * weights[conv_kernel - 1];
+    }
+    float acc_gate = 1.0f / (1.0f + expf(-acc));
+    float value = acc * acc_gate;
+    if (!is_v) {
+        __shared__ float squares[1024];
+        squares[column] = value * value;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (column < stride) {
+                squares[column] += squares[column + stride];
+            }
+            __syncthreads();
+        }
+        float inv = 1.0f / sqrtf(squares[0] + l2_eps);
+        value *= inv;
+        if (is_q) {
+            value *= 1.0f / sqrtf((float)state_size);
+        }
+    }
+    mixed[channel] = value;
+}
+
+// The number of value heads whose gates/betas travel in the kernel parameter
+// buffer of the fused GDN step. Gate vectors are host-computed from the CPU
+// alpha/beta projections; passing them by value keeps the step free of any
+// stream-ordered H2D copy between the projection and recurrence kernels.
+#define BI_GDN_MAX_HEADS 128
+struct BiGdnStepGates {
+    float gates[BI_GDN_MAX_HEADS];
+    float betas[BI_GDN_MAX_HEADS];
+};
+
+// Fused GDN decode step, second kernel: recurrent state update reading the
+// normalized q/k/v from `mixed` (the previous kernel's output) and z gating
+// from device memory, then the gated RMSNorm of each head output. The state
+// update loop order matches bi_gdn_update exactly so the recurrence stays
+// unchanged; the norm uses a block tree reduction over the head columns.
+// `state_size` must be a power of two (guarded by the Rust caller).
+extern "C" __global__ void bi_gdn_update_gated_norm(
+    float *state,
+    const float *mixed,
+    const float *z,
+    BiGdnStepGates heads,
+    const float *norm_weight,
+    float *out,
+    int key_heads,
+    int value_heads,
+    int state_size,
+    int head_pairing,
+    float rms_eps)
+{
+    int head = (int)blockIdx.x;
+    int column = (int)threadIdx.x;
+    if (head >= value_heads || column >= state_size) {
+        return;
+    }
+    int qk_dim = key_heads * state_size;
+    int source = head_pairing == 0 ? head / (value_heads / key_heads) : head % key_heads;
+    const float *q_head = mixed + (long long)source * state_size;
+    const float *k_head = mixed + qk_dim + (long long)source * state_size;
+    const float *v_head = mixed + 2 * qk_dim + (long long)head * state_size;
+    float decay = expf(heads.gates[head]);
+    float beta = heads.betas[head];
+    float *head_state = state + (long long)head * state_size * state_size;
+    float sk = 0.0f;
+    for (int row = 0; row < state_size; ++row) {
+        float *slot = head_state + (long long)row * state_size + column;
+        float value = *slot * decay;
+        *slot = value;
+        sk += value * k_head[row];
+    }
+    float delta = (v_head[column] - sk) * beta;
+    float dot_value = 0.0f;
+    for (int row = 0; row < state_size; ++row) {
+        float *slot = head_state + (long long)row * state_size + column;
+        float value = *slot + k_head[row] * delta;
+        *slot = value;
+        dot_value += value * q_head[row];
+    }
+    __shared__ float squares[1024];
+    squares[column] = dot_value * dot_value;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (column < stride) {
+            squares[column] += squares[column + stride];
+        }
+        __syncthreads();
+    }
+    float scale = 1.0f / sqrtf(squares[0] / (float)state_size + rms_eps);
+    float z_value = z[(long long)head * state_size + column];
+    float gate = 1.0f / (1.0f + expf(-z_value));
+    out[(long long)head * state_size + column] =
+        dot_value * scale * norm_weight[column] * gate;
+}
+
 #ifndef __CUDA_ARCH__
 // Host-side C ABI launchers (CUDA Driver API).
 //
@@ -1127,6 +1269,8 @@ struct BiCudaState {
     CUfunction attention_weighted;
     CUfunction rmsnorm;
     CUfunction gdn_update;
+    CUfunction gdn_conv_l2norm;
+    CUfunction gdn_update_gated_norm;
     CUdevice device;
     CUcontext context;
     CUdeviceptr scratch_in;
@@ -1173,6 +1317,8 @@ void bi_cuda_reset_functions() {
     bi_cuda_state.gemv_dual = nullptr;
     bi_cuda_state.gemv_quad = nullptr;
     bi_cuda_state.gemv_multi = nullptr;
+    bi_cuda_state.gdn_conv_l2norm = nullptr;
+    bi_cuda_state.gdn_update_gated_norm = nullptr;
 }
 
 int bi_cuda_ensure_context(char *errbuf, size_t errlen) {
@@ -1290,7 +1436,7 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         bi_cuda_unload_module();
         return failure;
     }
-    const char *names[15] = {
+    const char *names[17] = {
         "bi_gemv_f32",
         "bi_matmul_f32",
         "bi_gemv_quant_raw",
@@ -1306,8 +1452,10 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         "bi_gemv_f32_dual",
         "bi_gemv_f32_quad",
         "bi_gemv_f32_multi",
+        "bi_gdn_conv_l2norm",
+        "bi_gdn_update_gated_norm",
     };
-    CUfunction *slots[15] = {
+    CUfunction *slots[17] = {
         &bi_cuda_state.gemv,
         &bi_cuda_state.matmul,
         &bi_cuda_state.quant_gemv,
@@ -1323,8 +1471,10 @@ extern "C" int bi_cuda_load_module(const void *image, char *errbuf, size_t errle
         &bi_cuda_state.gemv_dual,
         &bi_cuda_state.gemv_quad,
         &bi_cuda_state.gemv_multi,
+        &bi_cuda_state.gdn_conv_l2norm,
+        &bi_cuda_state.gdn_update_gated_norm,
     };
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < 17; ++i) {
         result = cuModuleGetFunction(slots[i], bi_cuda_state.module, names[i]);
         if (result != CUDA_SUCCESS) {
             int failure = bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, names[i], result);
@@ -1814,6 +1964,79 @@ extern "C" int bi_cuda_gemv_f32_quad_device(
     return BI_LAUNCH_OK;
 }
 
+// Same launch as bi_cuda_gemv_f32_quad_device, but the concatenated output
+// stays in the caller-provided device buffer: no synchronize and no D2H. The
+// legacy default stream orders the next consumer kernel after this launch.
+extern "C" int bi_cuda_gemv_f32_quad_device_out(
+    unsigned long long matrix_a, unsigned long long matrix_b,
+    unsigned long long matrix_c, unsigned long long matrix_d,
+    const float *vector, unsigned long long out_handle,
+    int rows_a, int rows_b, int rows_c, int rows_d, int cols,
+    char *errbuf, size_t errlen) {
+    if (bi_cuda_state.gemv_quad == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA gemv_f32_quad is not loaded");
+    }
+    if (matrix_a == 0 || matrix_b == 0 || vector == nullptr || out_handle == 0 ||
+        rows_a <= 0 || rows_b <= 0 || rows_c < 0 || rows_d < 0 || cols <= 0 ||
+        (rows_c > 0 && matrix_c == 0) || (rows_d > 0 && matrix_d == 0)) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_gemv_f32_quad_device_out: invalid arguments");
+    }
+    long long total_rows = (long long)rows_a + (long long)rows_b + (long long)rows_c + (long long)rows_d;
+    if (total_rows > 2147483647LL) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_SHAPE, "bi_cuda_gemv_f32_quad_device_out: total rows exceeds i32");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    const size_t vector_bytes = (size_t)cols * sizeof(float);
+    int status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_in, &bi_cuda_state.scratch_in_bytes, vector_bytes, "scratch quad-out f32 vector", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    CUdeviceptr d_vector = bi_cuda_state.scratch_in;
+    CUdeviceptr d_out = (CUdeviceptr)out_handle;
+    CUresult copy_result = cuMemcpyHtoD(d_vector, vector, vector_bytes);
+    if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(quad-out f32 vector)", copy_result);
+    CUdeviceptr d_a = (CUdeviceptr)matrix_a;
+    CUdeviceptr d_b = (CUdeviceptr)matrix_b;
+    CUdeviceptr d_c = (CUdeviceptr)matrix_c;
+    CUdeviceptr d_d = (CUdeviceptr)matrix_d;
+    void *params[] = {&d_a, &d_b, &d_c, &d_d, &d_vector, &d_out, &rows_a, &rows_b, &rows_c, &rows_d, &cols};
+    CUresult result = cuLaunchKernel(bi_cuda_state.gemv_quad, (unsigned int)total_rows, 1, 1,
+                                     256, 1, 1, 256 * sizeof(float), nullptr, params, nullptr);
+    if (result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(quad-out gemv)", result);
+    return BI_LAUNCH_OK;
+}
+
+// Single-matrix F32 GEMV whose input vector already lives on the device. The
+// kernel consumes `vector_handle` without an H2D copy; the output is copied to
+// host after one synchronize, so this is the only host round trip in a device
+// chain that ends at this projection.
+extern "C" int bi_cuda_gemv_f32_device_input(
+    unsigned long long matrix, unsigned long long vector_handle, float *out,
+    int rows, int cols, char *errbuf, size_t errlen) {
+    if (bi_cuda_state.gemv == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA module is not loaded");
+    }
+    if (matrix == 0 || vector_handle == 0 || out == nullptr || rows <= 0 || cols <= 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_gemv_f32_device_input: invalid arguments");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    const size_t out_bytes = (size_t)rows * sizeof(float);
+    int status = bi_cuda_ensure_scratch(&bi_cuda_state.scratch_out, &bi_cuda_state.scratch_out_bytes, out_bytes, "scratch device-input f32 out", errbuf, errlen);
+    if (status != BI_LAUNCH_OK) return status;
+    CUdeviceptr d_matrix = (CUdeviceptr)matrix;
+    CUdeviceptr d_vector = (CUdeviceptr)vector_handle;
+    CUdeviceptr d_out = bi_cuda_state.scratch_out;
+    void *params[] = {&d_matrix, &d_vector, &d_out, &rows, &cols};
+    CUresult result = cuLaunchKernel(bi_cuda_state.gemv, (unsigned int)rows, 1, 1,
+                                     256, 1, 1, 256 * sizeof(float), nullptr, params, nullptr);
+    if (result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(gemv device input)", result);
+    return bi_cuda_sync_and_read(d_out, out, out_bytes, "gemv device input", errbuf, errlen);
+}
+
 extern "C" int bi_cuda_gdn_update(
     float *state, const float *q, const float *k, const float *v,
     const float *gates, const float *betas, float *out,
@@ -1935,6 +2158,107 @@ extern "C" int bi_cuda_gdn_update_device(
     }
     copy_result = cuMemcpyDtoH(out, d_out, v_bytes);
     if (copy_result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(gdn device out)", copy_result);
+    return BI_LAUNCH_OK;
+}
+
+// Device-resident GDN decode step: launch the conv+SiLU+L2norm kernel and the
+// recurrence+gated-RMSNorm kernel back to back on the legacy default stream.
+// Every activation comes from device memory (the qkv/z projection output and
+// the per-layer scratch/history/weight buffers); only gates/betas travel in
+// the kernel parameter buffer. No copy and no synchronize happen here.
+extern "C" int bi_cuda_gdn_step_device(
+    unsigned long long state_handle, unsigned long long history_handle,
+    unsigned long long proj_handle, unsigned long long mixed_handle,
+    unsigned long long norm_weight_handle, unsigned long long conv_weight_handle,
+    unsigned long long out_handle,
+    const float *gates, const float *betas,
+    int key_heads, int value_heads, int state_size, int conv_kernel, int head_pairing,
+    float l2_eps, float rms_eps,
+    char *errbuf, size_t errlen) {
+    if (bi_cuda_state.gdn_conv_l2norm == nullptr || bi_cuda_state.gdn_update_gated_norm == nullptr) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_NOT_LOADED, "CUDA GDN step kernels are not loaded");
+    }
+    if (state_handle == 0 || history_handle == 0 || proj_handle == 0 ||
+        mixed_handle == 0 || norm_weight_handle == 0 || conv_weight_handle == 0 || out_handle == 0 ||
+        gates == nullptr || betas == nullptr ||
+        key_heads <= 0 || value_heads <= 0 || value_heads > BI_GDN_MAX_HEADS ||
+        value_heads % key_heads != 0 || state_size <= 0 || state_size > 1024 ||
+        (state_size & (state_size - 1)) != 0 || conv_kernel <= 0 ||
+        (head_pairing != 0 && head_pairing != 1) ||
+        !(l2_eps > 0.0f) || !(rms_eps > 0.0f)) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_gdn_step_device: invalid arguments");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    BiGdnStepGates step_gates = {};
+    for (int head = 0; head < value_heads; ++head) {
+        step_gates.gates[head] = gates[head];
+        step_gates.betas[head] = betas[head];
+    }
+    CUdeviceptr d_state = (CUdeviceptr)state_handle;
+    CUdeviceptr d_history = (CUdeviceptr)history_handle;
+    CUdeviceptr d_qkv = (CUdeviceptr)proj_handle;
+    // `proj_handle` is the contiguous quad-GEMV output: qkv rows first, then
+    // the z rows used by the gated RMSNorm.
+    size_t conv_channels = (size_t)(2 * key_heads + value_heads) * (size_t)state_size;
+    CUdeviceptr d_z = d_qkv + conv_channels * sizeof(float);
+    CUdeviceptr d_mixed = (CUdeviceptr)mixed_handle;
+    CUdeviceptr d_norm_weight = (CUdeviceptr)norm_weight_handle;
+    CUdeviceptr d_conv_weight = (CUdeviceptr)conv_weight_handle;
+    CUdeviceptr d_out = (CUdeviceptr)out_handle;
+    void *conv_params[] = {&d_qkv, &d_conv_weight, &d_history, &d_mixed, &key_heads, &value_heads, &state_size, &conv_kernel, &l2_eps};
+    CUresult result = cuLaunchKernel(bi_cuda_state.gdn_conv_l2norm,
+                                     (unsigned int)(2 * key_heads + value_heads), 1, 1,
+                                     (unsigned int)state_size, 1, 1, 0, nullptr, conv_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(gdn_conv_l2norm)", result);
+    }
+    void *update_params[] = {&d_state, &d_mixed, &d_z, &step_gates, &d_norm_weight, &d_out, &key_heads, &value_heads, &state_size, &head_pairing, &rms_eps};
+    result = cuLaunchKernel(bi_cuda_state.gdn_update_gated_norm,
+                            (unsigned int)value_heads, 1, 1, (unsigned int)state_size, 1, 1, 0, nullptr,
+                            update_params, nullptr);
+    if (result != CUDA_SUCCESS) {
+        return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuLaunchKernel(gdn_update_gated_norm)", result);
+    }
+    return BI_LAUNCH_OK;
+}
+
+// Synchronize the context once and copy a device buffer back to host memory.
+// Used for the rare resynchronization points (device conv history -> CPU
+// reference/batch path, diagnostics); the hot path keeps data on device.
+extern "C" int bi_cuda_device_download(
+    unsigned long long device_handle, void *out, size_t bytes,
+    char *errbuf, size_t errlen) {
+    if (device_handle == 0 || out == nullptr || bytes == 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_device_download: invalid arguments");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    CUresult result = cuCtxSynchronize();
+    if (result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuCtxSynchronize(device download)", result);
+    result = cuMemcpyDtoH(out, (CUdeviceptr)device_handle, bytes);
+    if (result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyDtoH(device download)", result);
+    return BI_LAUNCH_OK;
+}
+
+// Copy host bytes into an existing device buffer (no allocation). Used to
+// repopulate the device conv history after a CPU/batch path advanced it.
+extern "C" int bi_cuda_device_upload(
+    unsigned long long device_handle, const void *data, size_t bytes,
+    char *errbuf, size_t errlen) {
+    if (device_handle == 0 || data == nullptr || bytes == 0) {
+        return bi_cuda_message(errbuf, errlen, BI_LAUNCH_ERR_INVALID, "bi_cuda_device_upload: invalid arguments");
+    }
+    {
+        int context_status = bi_cuda_activate_context(errbuf, errlen);
+        if (context_status != BI_LAUNCH_OK) return context_status;
+    }
+    CUresult result = cuMemcpyHtoD((CUdeviceptr)device_handle, data, bytes);
+    if (result != CUDA_SUCCESS) return bi_cuda_driver_error(errbuf, errlen, BI_LAUNCH_ERR_DRIVER, "cuMemcpyHtoD(device upload)", result);
     return BI_LAUNCH_OK;
 }
 
